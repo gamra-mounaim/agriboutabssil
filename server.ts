@@ -883,42 +883,54 @@ async function startServer() {
     }
   };
 
-  // Run on startup (with delay) and every 12 hours
-  setTimeout(async () => {
-    console.log("Running initial auto-backup...");
+  // Each full backup reads the WHOLE database (~6 MB of network transfer on Neon).
+  // Render restarts the server often (sleep/wake), so we must NOT back up on every
+  // startup. This guard makes sure a scheduled backup runs at most once per `minHours`,
+  // using a timestamp stored in the database (survives restarts).
+  const shouldRunScheduledBackup = async (key: string, minHours: number): Promise<boolean> => {
     try {
-      await performAutoBackup();
+      const row = (await db.prepare(
+        'SELECT EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - created_at)) / 3600 AS hours_ago FROM backup_history WHERE id = ?'
+      ).get(key)) as any;
+      if (row && row.hours_ago !== null && Number(row.hours_ago) < minHours) {
+        console.log(`Scheduled backup "${key}" skipped (last run ${Number(row.hours_ago).toFixed(1)}h ago).`);
+        return false;
+      }
+      await db.prepare(
+        'INSERT INTO backup_history (id, filename, created_at) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT (id) DO UPDATE SET created_at = CURRENT_TIMESTAMP'
+      ).run(key, key);
+      return true;
     } catch (err) {
-      console.error("Initial auto-backup failed:", err);
+      console.error(`Backup guard check failed for "${key}", skipping to protect quota:`, err);
+      return false;
     }
-  }, 5000); // Wait 5 seconds after startup to avoid blocking initial requests
+  };
 
-  // Run initial Google Drive backup 15 seconds after startup if connected
-  setTimeout(async () => {
+  const runScheduledEmailBackup = async () => {
     try {
-      await performDriveAutoBackup();
-    } catch (err) {
-      console.error("Initial Drive auto-backup failed:", err);
-    }
-  }, 15000);
-
-  // Email auto-backup interval (12 hours)
-  setInterval(async () => {
-    try {
-      await performAutoBackup();
+      if (await shouldRunScheduledBackup('sched_email_backup', 23)) {
+        await performAutoBackup();
+      }
     } catch (err) {
       console.error("Scheduled auto-backup failed:", err);
     }
-  }, 12 * 60 * 60 * 1000);
+  };
 
-  // Google Drive auto-backup interval (10 hours)
-  setInterval(async () => {
+  const runScheduledDriveBackup = async () => {
     try {
-      await performDriveAutoBackup();
+      if (await shouldRunScheduledBackup('sched_drive_backup', 23)) {
+        await performDriveAutoBackup();
+      }
     } catch (err) {
       console.error("Scheduled Drive auto-backup failed:", err);
     }
-  }, 10 * 60 * 60 * 1000);
+  };
+
+  // Check shortly after startup, then every 6 hours (actual backup runs max once per day)
+  setTimeout(runScheduledEmailBackup, 60000);
+  setTimeout(runScheduledDriveBackup, 90000);
+  setInterval(runScheduledEmailBackup, 6 * 60 * 60 * 1000);
+  setInterval(runScheduledDriveBackup, 6 * 60 * 60 * 1000);
 
   app.post("/api/backup/email/send", authMiddleware, async (req, res) => {
     try {

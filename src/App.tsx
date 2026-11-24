@@ -399,9 +399,27 @@ export default function App() {
   useEffect(() => {
     if (profileReady) {
       refreshData();
-      // ✅ FIX: Polling reduced to 60s to reduce server load (was 30s)
-      const interval = setInterval(refreshData, 60000);
-      return () => clearInterval(interval);
+      // Each refresh downloads 14 lists from the database. To protect the Neon
+      // monthly network quota: refresh every 5 minutes, only when the tab is
+      // visible, and refresh immediately when the user comes back to the tab.
+      let lastRefresh = Date.now();
+      const REFRESH_MS = 5 * 60 * 1000;
+      const tick = () => {
+        if (document.visibilityState !== 'visible') return;
+        lastRefresh = Date.now();
+        refreshData();
+      };
+      const interval = setInterval(tick, REFRESH_MS);
+      const onVisible = () => {
+        if (document.visibilityState === 'visible' && Date.now() - lastRefresh > 60000) {
+          tick();
+        }
+      };
+      document.addEventListener('visibilitychange', onVisible);
+      return () => {
+        clearInterval(interval);
+        document.removeEventListener('visibilitychange', onVisible);
+      };
     }
   }, [profileReady, refreshData]);
 
@@ -497,18 +515,17 @@ export default function App() {
 
     const runAutoBackup = async () => {
       try {
+        // Backups are scheduled on the server (max once per day).
+        // Each device used to trigger a full database dump every 5 hours, which
+        // consumed most of the Neon monthly network quota. Now a device only
+        // triggers one if no backup happened for more than 3 days.
         const lastBackup = localStorage.getItem('last_auto_backup_timestamp');
         const now = Date.now();
-        // Trigger auto backup every 5 hours of active app usage
-        if (!lastBackup || now - parseInt(lastBackup) > 5 * 60 * 60 * 1000) {
+        if (!lastBackup || now - parseInt(lastBackup) > 3 * 24 * 60 * 60 * 1000) {
           localStorage.setItem('last_auto_backup_timestamp', now.toString());
           
-          console.log("Triggering scheduled auto-backups...");
-          const promises = [];
-          promises.push(api.sendBackupEmail().catch(() => {}));
-          promises.push(api.backupToGoogleDrive().catch(() => {}));
-          
-          await Promise.all(promises);
+          console.log("Triggering fallback auto-backup...");
+          await api.sendBackupEmail().catch(() => {});
         }
       } catch (err) {
         console.error("Auto backup error:", err);
@@ -516,7 +533,7 @@ export default function App() {
     };
 
     runAutoBackup();
-    const interval = setInterval(runAutoBackup, 60 * 60 * 1000); // Check every hour
+    const interval = setInterval(runAutoBackup, 6 * 60 * 60 * 1000); // Check every 6 hours
     return () => clearInterval(interval);
   }, [settings?.autoBackup, user]);
 
