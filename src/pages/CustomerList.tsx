@@ -1918,24 +1918,41 @@ export default function CustomerList() {
                                    <div className="flex items-center gap-1">
                                      {item.type === 'SALE' && (
                                        <button 
-                                         onClick={async () => {
-                                           try {
-                                             let sale = sales.find((s: any) => s.id === item.id);
-                                             if (!sale) {
-                                                const allSales = await api.getSales();
-                                                sale = allSales.find((s: any) => s.id === item.id);
-                                             }
-                                             if (sale) {
-                                               if (!sale.items || sale.items.length === 0) {
-                                                 const items = await api.getSaleItems(sale.id);
-                                                 sale = { ...sale, items };
-                                               }
-                                               setSelectedSaleToShow(sale);
-                                             }
-                                           } catch (e) {
-                                             console.error("View error:", e);
-                                           }
-                                         }}
+                                          onClick={async () => {
+                                            try {
+                                              let sale = sales.find((s: any) => s.id === item.id);
+                                              if (!sale) {
+                                                 const allSales = await api.getSales();
+                                                 sale = allSales.find((s: any) => s.id === item.id);
+                                              }
+                                              let saleItems = sale?.items;
+                                              if (!saleItems || saleItems.length === 0) {
+                                                saleItems = await api.getSaleItems(item.id);
+                                              }
+                                              const discountVal = Number(sale?.discount !== undefined && sale?.discount !== null ? sale.discount : ((item as any).discount || 0));
+                                              const subtotalVal = Number(sale?.subtotal !== undefined && sale?.subtotal !== null ? sale.subtotal : ((item as any).subtotal || (Number(sale?.total || item.amount) + discountVal)));
+                                              const staff = appUsers?.find((u: any) => u.id === (sale?.staffId || (item as any).staffId || (item as any).staff_id) || u.username === (sale?.staffId || (item as any).staffId));
+                                              const staffName = (sale as any)?.staffName || (item as any).staffName || staff?.username || staff?.email?.split('@')[0] || sale?.staffId || '';
+
+                                              setSelectedSaleToShow({
+                                                ...(sale || {}),
+                                                id: sale?.id || item.id,
+                                                invoiceNumber: sale?.invoiceNumber || (item as any).invoice_number || (item as any).invoiceNumber,
+                                                date: sale?.date || item.date,
+                                                total: sale?.total !== undefined ? sale.total : item.amount,
+                                                items: saleItems || [],
+                                                discount: discountVal,
+                                                subtotal: subtotalVal,
+                                                paymentMethod: sale?.paymentMethod || (item as any).payment_method || (item as any).paymentMethod,
+                                                staffId: sale?.staffId || (item as any).staffId || (item as any).staff_id,
+                                                staffName: staffName,
+                                                checkNumber: sale?.checkNumber || (item as any).check_number,
+                                                checkOwner: sale?.checkOwner || (item as any).check_owner
+                                              });
+                                            } catch (e) {
+                                              console.error("View error:", e);
+                                            }
+                                          }}
                                          className="p-2 hover:bg-slate-100 dark:hover:bg-slate-700/60 rounded-xl transition-colors text-text-secondary hover:text-accent border border-transparent hover:border-border-subtle"
                                          title={t.view}
                                        >
@@ -1943,33 +1960,43 @@ export default function CustomerList() {
                                        </button>
                                      )}
                                      <button 
-                                       onClick={async () => {
-                                         if (item.type === 'SALE') {
-                                           try {
-                                             let sale = sales.find((s: any) => s.id === item.id);
-                                             if (!sale) {
-                                                const allSales = await api.getSales();
-                                                sale = allSales.find((s: any) => s.id === item.id);
-                                             }
-                                             if (sale) {
-                                               if (!sale.items || sale.items.length === 0) {
-                                                 const items = await api.getSaleItems(sale.id);
-                                                 sale = { ...sale, items };
-                                               }
-                                               generateInvoicePDF({
-                                                 saleId: sale.id,
-                                                 invoiceNumber: sale.invoiceNumber,
-                                                 date: sale.date,
-                                                 items: (sale.items || []).map((i: any) => ({ name: i.name, qty: i.qty, price: i.price })),
-                                                 total: sale.total,
-                                                 clientName: selectedCustomer?.name,
-                                                 clientPhone: selectedCustomer?.phone
-                                               }, language, settings);
-                                             }
-                                           } catch (e) {
-                                             console.error("Print error:", e);
-                                           }
-                                         } else {
+                                        onClick={async () => {
+                                          if (item.type === 'SALE') {
+                                            try {
+                                              let sale = sales.find((s: any) => s.id === item.id);
+                                              if (!sale) {
+                                                 const allSales = await api.getSales();
+                                                 sale = allSales.find((s: any) => s.id === item.id);
+                                              }
+                                              let saleItems = sale?.items;
+                                              if (!saleItems || saleItems.length === 0) {
+                                                saleItems = await api.getSaleItems(item.id);
+                                              }
+                                              const discountVal = Number(sale?.discount !== undefined && sale?.discount !== null ? sale.discount : ((item as any).discount || 0));
+                                              const subtotalVal = Number(sale?.subtotal !== undefined && sale?.subtotal !== null ? sale.subtotal : ((item as any).subtotal || (Number(sale?.total || item.amount) + discountVal)));
+                                              const staff = appUsers?.find((u: any) => u.id === (sale?.staffId || (item as any).staffId || (item as any).staff_id) || u.username === (sale?.staffId || (item as any).staffId));
+                                              const staffName = (sale as any)?.staffName || (item as any).staffName || staff?.username || staff?.email?.split('@')[0] || sale?.staffId || '';
+
+                                              generateInvoicePDF({
+                                                saleId: sale?.id || item.id,
+                                                invoiceNumber: sale?.invoiceNumber || (item as any).invoice_number || (item as any).invoiceNumber,
+                                                date: sale?.date || item.date,
+                                                items: (saleItems || []).map((i: any) => ({ name: i.name, qty: i.qty, price: i.price })),
+                                                total: sale?.total !== undefined ? sale.total : item.amount,
+                                                subtotal: subtotalVal,
+                                                discount: discountVal,
+                                                clientName: selectedCustomer?.name,
+                                                clientPhone: selectedCustomer?.phone,
+                                                clientAddress: selectedCustomer?.address,
+                                                staffName: staffName,
+                                                paymentMethod: (sale?.paymentMethod || (item as any).payment_method || (item as any).paymentMethod)?.toUpperCase(),
+                                                checkNumber: sale?.checkNumber || (item as any).check_number,
+                                                checkOwner: sale?.checkOwner || (item as any).check_owner
+                                              }, language, settings);
+                                            } catch (e) {
+                                              console.error("Print error:", e);
+                                            }
+                                          } else {
                                            generateTransactionReceiptPDF({ 
                                              customerName: selectedCustomer.name, 
                                              type: item.type, 
@@ -2132,17 +2159,30 @@ export default function CustomerList() {
               <div className="p-6 bg-bg-base border-t border-border-subtle flex gap-3">
                 <button 
                   onClick={() => {
+                    const discountVal = Number(selectedSaleToShow.discount ?? 0);
+                    const subtotalVal = Number(selectedSaleToShow.subtotal ?? (Number(selectedSaleToShow.total || 0) + discountVal));
+                    const staff = appUsers?.find((u: any) => u.id === selectedSaleToShow.staffId || u.username === selectedSaleToShow.staffId);
+                    const staffName = (selectedSaleToShow as any).staffName || staff?.username || staff?.email?.split('@')[0] || selectedSaleToShow.staffId || '';
+
                     generateInvoicePDF({
                       saleId: selectedSaleToShow.id,
                       invoiceNumber: selectedSaleToShow.invoiceNumber,
                       date: selectedSaleToShow.date,
                       items: (selectedSaleToShow.items || []).map((i: any) => ({ name: i.name, qty: i.qty, price: i.price })),
                       total: selectedSaleToShow.total,
-                      subtotal: selectedSaleToShow.subtotal,
-                      discount: selectedSaleToShow.discount,
+                      subtotal: subtotalVal,
+                      discount: discountVal,
                       clientName: selectedCustomer?.name,
-                                            clientPhone: selectedCustomer?.phone
-                                          }, language, settings);
+                      clientPhone: selectedCustomer?.phone,
+                      clientAddress: selectedCustomer?.address,
+                      staffName: staffName,
+                      paymentMethod: selectedSaleToShow.paymentMethod?.toUpperCase(),
+                      checkNumber: selectedSaleToShow.checkNumber,
+                      checkOwner: selectedSaleToShow.checkOwner,
+                      cashAmount: selectedSaleToShow.cashAmount,
+                      checkAmount: selectedSaleToShow.checkAmount,
+                      debtAmount: selectedSaleToShow.debtAmount
+                    }, language, settings);
                   }}
                   className="flex-1 bg-accent text-white font-black py-3 rounded-xl hover:opacity-90 transition-all text-xs uppercase tracking-widest flex items-center justify-center gap-2"
                 >

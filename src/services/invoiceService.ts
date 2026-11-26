@@ -295,8 +295,23 @@ export const generateInvoicePDF = (data: InvoiceData, language: string = 'en', s
   });
 
   let finalY = (doc as any).lastAutoTable.finalY + 6;
-  const discountVal = data.discount || 0;
-  const subtotalVal = data.subtotal || (data.total + discountVal);
+
+  // Calculate sum of line items to safely auto-detect discount if missing or zero
+  const calculatedItemsTotal = (data.items || []).reduce(
+    (sum, item) => sum + (Number(item.price || 0) * Number(item.qty || 0)), 
+    0
+  );
+  
+  let discountVal = (data.discount !== undefined && data.discount !== null) ? Number(data.discount) : 0;
+  
+  // If discount was not passed or 0, but items sum exceeds the net total, infer the discount
+  if (discountVal <= 0 && calculatedItemsTotal > Number(data.total || 0) + 0.05) {
+    discountVal = Math.round((calculatedItemsTotal - Number(data.total || 0)) * 100) / 100;
+  }
+
+  const subtotalVal = (data.subtotal !== undefined && data.subtotal !== null && Number(data.subtotal) > 0)
+    ? Number(data.subtotal)
+    : (discountVal > 0 ? (Number(data.total || 0) + discountVal) : (calculatedItemsTotal || Number(data.total || 0)));
 
   // Avoid overflow into footer
   if (finalY + (discountVal > 0 ? 36 : 22) > pageHeight - 26) {
