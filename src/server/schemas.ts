@@ -164,6 +164,12 @@ export const settingsSchema = z.object({
   shopAddress: z.string().max(400).optional(),
   shopPhone: z.string().max(80).optional(),
   autoBackup: z.boolean().optional(),
+  seasonalTheme: z.enum([
+    'auto', 'default', 'ramadan', 'eid_fitr', 'eid_adha',
+    'spring', 'summer', 'autumn', 'winter', 'national'
+  ]).optional(),
+  seasonalEffects: z.boolean().optional(),
+  seasonalInvoiceGreeting: z.boolean().optional(),
 });
 
 // Note: loginSchema intentionally does not enforce minimum password length

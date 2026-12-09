@@ -305,8 +305,8 @@ async function startServer() {
     res.json({ status: "ok", dbReady, timestamp: new Date().toISOString() });
   });
 
-  // Protect all /api routes by default except public auth/health endpoints
-  const publicApiPaths = new Set(['/health', '/auth/login', '/auth/verify', '/auth/google/callback']);
+  // Protect all /api routes by default except public auth/health/theme endpoints
+  const publicApiPaths = new Set(['/health', '/theme/public', '/auth/login', '/auth/verify', '/auth/google/callback']);
   app.use('/api', (req, res, next) => {
     if (publicApiPaths.has(req.path)) {
       return next();
@@ -4546,6 +4546,26 @@ async function startServer() {
     }
   });
 
+  // --- Public Seasonal Theme Endpoint (for Login screen branding) ---
+  app.get("/api/theme/public", async (req, res) => {
+    try {
+      const s = await db.prepare('SELECT shop_name, seasonal_theme, seasonal_effects, seasonal_invoice_greeting FROM settings WHERE id = ?').get('main') as any;
+      res.json({
+        shopName: s?.shop_name || 'AGRI BOUTABSSIL',
+        seasonalTheme: s?.seasonal_theme || 'auto',
+        seasonalEffects: s?.seasonal_effects !== false,
+        seasonalInvoiceGreeting: s?.seasonal_invoice_greeting !== false
+      });
+    } catch {
+      res.json({
+        shopName: 'AGRI BOUTABSSIL',
+        seasonalTheme: 'auto',
+        seasonalEffects: true,
+        seasonalInvoiceGreeting: true
+      });
+    }
+  });
+
   // --- Settings API ---
   app.get("/api/settings", authMiddleware, async (req, res) => {
     try {
@@ -4557,21 +4577,30 @@ async function startServer() {
   });
 
   app.post("/api/settings", authMiddleware, requireAdmin, validate(schemas.settingsSchema), async (req, res) => {
-    const { shopName, shopAddress, shopPhone, autoBackup } = req.body;
+    const { shopName, shopAddress, shopPhone, autoBackup, seasonalTheme, seasonalEffects, seasonalInvoiceGreeting } = req.body;
     try {
       const existing = await db.prepare('SELECT * FROM settings WHERE id = ?').get('main') as any;
       const nextShopName = shopName !== undefined ? shopName : (existing?.shop_name || 'Mon Magasin');
       const nextShopAddress = shopAddress !== undefined ? shopAddress : (existing?.shop_address || '');
       const nextShopPhone = shopPhone !== undefined ? shopPhone : (existing?.shop_phone || '');
       const nextAutoBackup = autoBackup !== undefined ? Boolean(autoBackup) : (existing?.auto_backup !== false);
+      const nextSeasonalTheme = seasonalTheme !== undefined ? seasonalTheme : (existing?.seasonal_theme || 'auto');
+      const nextSeasonalEffects = seasonalEffects !== undefined ? Boolean(seasonalEffects) : (existing?.seasonal_effects !== false);
+      const nextSeasonalInvoiceGreeting = seasonalInvoiceGreeting !== undefined ? Boolean(seasonalInvoiceGreeting) : (existing?.seasonal_invoice_greeting !== false);
 
       await db.prepare(`
         UPDATE settings 
-        SET shop_name = ?, shop_address = ?, shop_phone = ?, auto_backup = ?, updated_at = CURRENT_TIMESTAMP
+        SET shop_name = ?, shop_address = ?, shop_phone = ?, auto_backup = ?,
+            seasonal_theme = ?, seasonal_effects = ?, seasonal_invoice_greeting = ?,
+            updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
-      `).run(nextShopName, nextShopAddress, nextShopPhone, nextAutoBackup, 'main');
+      `).run(
+        nextShopName, nextShopAddress, nextShopPhone, nextAutoBackup,
+        nextSeasonalTheme, nextSeasonalEffects, nextSeasonalInvoiceGreeting,
+        'main'
+      );
       
-      logActivity(req, 'SETTINGS', 'update', `Paramètres de la boutique mis à jour : ${nextShopName} (Auto-backup: ${nextAutoBackup ? 'ON' : 'OFF'})`);
+      logActivity(req, 'SETTINGS', 'update', `Paramètres mis à jour : ${nextShopName} (Thème: ${nextSeasonalTheme}, Auto-backup: ${nextAutoBackup ? 'ON' : 'OFF'})`);
       res.json({ status: "success" });
     } catch (error: any) {
       res.status(500).json({ status: "error", message: safeErrorMessage(error) });

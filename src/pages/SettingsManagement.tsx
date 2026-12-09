@@ -3,6 +3,15 @@ import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import * as LucideIcons from 'lucide-react';
 import { formatNumber, cn } from '../utils';
+import {
+  SEASONAL_THEMES,
+  SeasonalThemePreference,
+  ResolvedSeasonalTheme,
+  detectAutoSeasonalTheme,
+  resolveSeasonalTheme,
+  applySeasonalThemeToDOM,
+  getHijriDateInfo
+} from '../utils/seasonalTheme';
 import { Product, Category, Customer, Sale, SaleItem, Supplier, UserProfile, Payment, ActivityLog, CheckDoc, Notification, TransactionRecord, moroccanBanks } from '../types';
 import { Language, translations } from '../translations';
 import { useStore, useAuthStore } from '../store/useStore';
@@ -18,7 +27,7 @@ import {
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip as ReChartsTooltip, ResponsiveContainer, PieChart, Pie, Cell, Legend } from 'recharts';
 
 // Destructure common icons to avoid TS errors
-const { Search, Archive, ArrowRightLeft, Hash, User, CalendarClock, FolderOpen, Eye, CheckCircle, Sparkles, UserCog, Store, ChevronRight, ShieldAlert, Cloud, Plus, Edit2, Trash2, CheckCircle2, XCircle, AlertTriangle, Printer, FileText, ChevronDown, ChevronUp, Image: ImageIcon, Camera, RefreshCw, X, ShoppingCart, DollarSign, ArrowUpRight, ArrowDownRight, Package, Users, Wallet, TrendingUp, Calendar, Activity, CreditCard, LayoutGrid, Download, ShieldCheck, AlertCircle, Save, Undo, History, UserPlus, Lock, Key, LogOut, Settings: SettingsIcon, MapPin, Phone, Mail, Link, Globe } = LucideIcons;
+const { Search, Archive, ArrowRightLeft, Hash, User, CalendarClock, FolderOpen, Eye, CheckCircle, Sparkles, UserCog, Store, ChevronRight, ShieldAlert, Cloud, Plus, Edit2, Trash2, CheckCircle2, XCircle, AlertTriangle, Printer, FileText, ChevronDown, ChevronUp, Image: ImageIcon, Camera, RefreshCw, X, ShoppingCart, DollarSign, ArrowUpRight, ArrowDownRight, Package, Users, Wallet, TrendingUp, Calendar, Activity, CreditCard, LayoutGrid, Download, ShieldCheck, AlertCircle, Save, Undo, History, UserPlus, Lock, Key, LogOut, Settings: SettingsIcon, MapPin, Phone, Mail, Link, Globe, Palette, Wand2 } = LucideIcons;
 
 export default function SettingsManagement({ 
   isDriveConnected,
@@ -41,14 +50,21 @@ export default function SettingsManagement({
   const loggedInProfile = users.find(u => u.id === (currentUser?.id || currentUser?.uid));
   const isGamraAdmin = currentUser?.username?.toLowerCase() === 'gamra' || currentUser?.id === 'admin' || loggedInProfile?.username?.toLowerCase() === 'gamra' || loggedInProfile?.id === 'admin' || loggedInProfile?.role === 'admin' || currentUser?.role === 'admin';
   const canManageStaff = isGamraAdmin || loggedInProfile?.role === 'admin';
-  const [tab, setTab] = useState<'shop' | 'users' | 'backup'>('shop');
+  const [tab, setTab] = useState<'shop' | 'themes' | 'users' | 'backup'>('shop');
   
   // Shop details form state
   const [shopName, setShopName] = useState(settings?.shopName || '');
   const [shopPhone, setShopPhone] = useState(settings?.shopPhone || '');
   const [shopAddress, setShopAddress] = useState(settings?.shopAddress || '');
   const [autoBackup, setAutoBackup] = useState(settings?.autoBackup || false);
+  const [seasonalTheme, setSeasonalTheme] = useState<SeasonalThemePreference>((settings?.seasonalTheme || 'auto') as SeasonalThemePreference);
+  const [seasonalEffects, setSeasonalEffects] = useState<boolean>(settings?.seasonalEffects !== false);
+  const [seasonalInvoiceGreeting, setSeasonalInvoiceGreeting] = useState<boolean>(settings?.seasonalInvoiceGreeting !== false);
   const [saving, setSaving] = useState(false);
+  const [savingTheme, setSavingTheme] = useState(false);
+
+  const autoDetectedTheme = useMemo(() => detectAutoSeasonalTheme(), []);
+  const hijriToday = useMemo(() => getHijriDateInfo(), []);
 
   useEffect(() => {
     if (settings) {
@@ -56,8 +72,60 @@ export default function SettingsManagement({
       setShopPhone(settings.shopPhone || '');
       setShopAddress(settings.shopAddress || '');
       setAutoBackup(settings.autoBackup || false);
+      setSeasonalTheme((settings.seasonalTheme || 'auto') as SeasonalThemePreference);
+      setSeasonalEffects(settings.seasonalEffects !== false);
+      setSeasonalInvoiceGreeting(settings.seasonalInvoiceGreeting !== false);
     }
   }, [settings]);
+
+  // Live preview seasonal theme while editing in the Theme Studio tab
+  useEffect(() => {
+    if (tab === 'themes') {
+      const resolved = resolveSeasonalTheme(seasonalTheme);
+      applySeasonalThemeToDOM(resolved, seasonalEffects);
+      window.dispatchEvent(new CustomEvent('seasonal_theme_preview', {
+        detail: { theme: resolved, effects: seasonalEffects }
+      }));
+    }
+    return () => {
+      if (tab === 'themes') {
+        const savedPref = (settings?.seasonalTheme || 'auto') as SeasonalThemePreference;
+        const savedEffects = settings?.seasonalEffects !== false;
+        const savedResolved = resolveSeasonalTheme(savedPref);
+        applySeasonalThemeToDOM(savedResolved, savedEffects);
+        window.dispatchEvent(new CustomEvent('seasonal_theme_preview', {
+          detail: { theme: savedResolved, effects: savedEffects }
+        }));
+      }
+    };
+  }, [tab, seasonalTheme, seasonalEffects, settings]);
+
+  const handleSaveThemeSettings = async () => {
+    setSavingTheme(true);
+    try {
+      await api.updateSettings({
+        seasonalTheme,
+        seasonalEffects,
+        seasonalInvoiceGreeting
+      });
+      localStorage.setItem('seasonal_theme_cache', JSON.stringify({
+        seasonalTheme,
+        seasonalEffects,
+        seasonalInvoiceGreeting
+      }));
+      setMessage({
+        text: language === 'ar'
+          ? 'تم حفظ وتطبيق المظهر لجميع الأجهزة بنجاح'
+          : 'Thème enregistré et appliqué pour tous les appareils',
+        type: 'success'
+      });
+      onRefresh();
+    } catch (err: any) {
+      setMessage({ text: err.message, type: 'error' });
+    } finally {
+      setSavingTheme(false);
+    }
+  };
 
   const handleUpdateSettings = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -157,7 +225,7 @@ export default function SettingsManagement({
   return (
     <div className="space-y-6 max-w-7xl mx-auto">
       {/* Modern Tabs Navigation */}
-      <div className="flex items-center gap-2 p-1.5 bg-card/80 backdrop-blur-md rounded-2xl border border-border-subtle w-fit shadow-xs">
+      <div className="flex flex-wrap items-center gap-2 p-1.5 bg-card/80 backdrop-blur-md rounded-2xl border border-border-subtle w-fit shadow-xs">
         <button 
           onClick={() => setTab('shop')}
           className={cn(
@@ -169,6 +237,18 @@ export default function SettingsManagement({
         >
           <Store className="w-4 h-4" />
           {t.shopDetails}
+        </button>
+        <button 
+          onClick={() => setTab('themes')}
+          className={cn(
+            "flex items-center gap-2 px-5 py-2.5 rounded-xl font-bold text-xs uppercase tracking-wider transition-all cursor-pointer",
+            tab === 'themes' 
+              ? "bg-accent text-white shadow-md shadow-accent/25" 
+              : "text-text-secondary hover:text-text-main hover:bg-bg-base/70"
+          )}
+        >
+          <Palette className="w-4 h-4" />
+          {language === 'ar' ? 'المظهر والمناسبات' : language === 'fr' ? 'Thèmes & Saisons' : 'Themes & Seasons'}
         </button>
         {canManageStaff && (
           <button 
@@ -382,6 +462,222 @@ export default function SettingsManagement({
                 </p>
               </div>
             </div>
+          </div>
+        </motion.div>
+      )}
+
+      {tab === 'themes' && (
+        <motion.div
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          className="space-y-6"
+        >
+          {/* Executive Hero Header */}
+          <div className={cn(
+            'p-6 sm:p-7 rounded-3xl text-white shadow-xl relative overflow-hidden bg-gradient-to-br',
+            SEASONAL_THEMES[resolveSeasonalTheme(seasonalTheme)].bannerGradient
+          )}>
+            <div className="absolute -top-12 -right-12 w-52 h-52 bg-white/10 rounded-full blur-3xl pointer-events-none" />
+            <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+              <div className="space-y-1.5">
+                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/15 backdrop-blur-md text-[10px] font-black uppercase tracking-widest border border-white/20">
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>{language === 'ar' ? 'استوديو المظهر والمناسبات' : 'Studio Thèmes Saisonniers & Fêtes'}</span>
+                </div>
+                <h3 className="text-xl sm:text-2xl font-black tracking-tight flex items-center gap-2.5">
+                  <span>{SEASONAL_THEMES[resolveSeasonalTheme(seasonalTheme)].emoji}</span>
+                  <span>
+                    {seasonalTheme === 'auto'
+                      ? (language === 'ar'
+                          ? `الوضع الذكي التلقائي (${SEASONAL_THEMES[autoDetectedTheme].label.ar})`
+                          : `Mode Automatique (${SEASONAL_THEMES[autoDetectedTheme].label.fr})`)
+                      : SEASONAL_THEMES[resolveSeasonalTheme(seasonalTheme)].label[language]}
+                  </span>
+                </h3>
+                <p className="text-xs sm:text-sm text-white/85 font-medium max-w-2xl">
+                  {language === 'ar'
+                    ? 'قم بمعاينة أي مظهر مباشرة بنقرة واحدة، ثم اضغط حفظ لتطبيقه تلقائياً على جميع حواسيب وهواتف المحل.'
+                    : 'Cliquez sur n\'importe quel thème pour le prévisualiser instantanément, puis enregistrez pour synchroniser tous vos appareils.'}
+                </p>
+                {hijriToday && (
+                  <div className="pt-1 flex flex-wrap items-center gap-2 text-[11px] font-bold text-white/90">
+                    <span className="px-2.5 py-1 rounded-xl bg-black/20 border border-white/15">
+                      📅 {new Date().toLocaleDateString(language === 'ar' ? 'ar-MA' : 'fr-FR', { dateStyle: 'long' })}
+                    </span>
+                    <span className="px-2.5 py-1 rounded-xl bg-black/20 border border-white/15">
+                      🌙 {language === 'ar' ? hijriToday.formattedAr : hijriToday.formattedFr}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleSaveThemeSettings}
+                  disabled={savingTheme}
+                  className="px-6 py-3.5 rounded-2xl bg-white text-slate-900 hover:bg-white/90 font-black text-xs uppercase tracking-wider flex items-center gap-2 shadow-lg transition-all cursor-pointer disabled:opacity-60"
+                >
+                  {savingTheme ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                  <span>
+                    {savingTheme
+                      ? (language === 'ar' ? 'جاري الحفظ...' : 'Enregistrement...')
+                      : (language === 'ar' ? 'حفظ وتطبيق للجميع' : 'Appliquer à tous')}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Automatic Mode Card */}
+          <div
+            onClick={() => setSeasonalTheme('auto')}
+            className={cn(
+              'p-5 rounded-3xl border-2 transition-all cursor-pointer flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-card',
+              seasonalTheme === 'auto'
+                ? 'border-accent shadow-lg shadow-accent/10 ring-2 ring-accent/20'
+                : 'border-border-subtle hover:border-accent/40'
+            )}
+          >
+            <div className="flex items-start sm:items-center gap-4">
+              <div className="w-12 h-12 rounded-2xl bg-accent/10 text-accent flex items-center justify-center shrink-0 border border-accent/20">
+                <Wand2 className="w-6 h-6" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h4 className="text-base font-black text-text-main">
+                    {language === 'ar' ? 'تغيير تلقائي ذكي (الموصى به)' : 'Mode Automatique Intelligent (Recommandé)'}
+                  </h4>
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase bg-accent/10 text-accent border border-accent/20">
+                    {language === 'ar' ? `النشط اليوم: ${SEASONAL_THEMES[autoDetectedTheme].label.ar}` : `Actif : ${SEASONAL_THEMES[autoDetectedTheme].label.fr}`}
+                  </span>
+                </div>
+                <p className="text-xs text-text-secondary font-medium mt-0.5">
+                  {language === 'ar'
+                    ? 'يتعرف النظام تلقائياً على الفصول الأربعة + التقويم الهجري (رمضان، عيد الفطر، عيد الأضحى) + الأعياد الوطنية المغربية.'
+                    : 'Détecte automatiquement les 4 saisons, le calendrier Hijri (Ramadan, Aïd El-Fitr, Aïd El-Adha) et les fêtes nationales marocaines.'}
+                </p>
+              </div>
+            </div>
+            <div className={cn(
+              'w-6 h-6 rounded-full border-2 flex items-center justify-center shrink-0',
+              seasonalTheme === 'auto' ? 'border-accent bg-accent text-white' : 'border-border-subtle'
+            )}>
+              {seasonalTheme === 'auto' && <CheckCircle2 className="w-4 h-4" />}
+            </div>
+          </div>
+
+          {/* Occasions & Religious Holidays */}
+          {(['occasion', 'season', 'classic'] as const).map((groupKey) => {
+            const items = (Object.values(SEASONAL_THEMES) as typeof SEASONAL_THEMES[ResolvedSeasonalTheme][])
+              .filter((th) => th.category === groupKey);
+            const groupTitle = groupKey === 'occasion'
+              ? (language === 'ar' ? 'المناسبات الدينية والوطنية' : 'Ramadan, Aïds & Fêtes Nationales')
+              : groupKey === 'season'
+                ? (language === 'ar' ? 'الفصول الأربعة' : 'Les 4 Saisons Agricoles')
+                : (language === 'ar' ? 'المظهر الرسمي الكلاسيكي' : 'Thème Classique Permanent');
+
+            return (
+              <div key={groupKey} className="space-y-3">
+                <h4 className="text-xs font-black uppercase tracking-widest text-text-secondary px-1">
+                  {groupTitle}
+                </h4>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                  {items.map((item) => {
+                    const isSelected = seasonalTheme === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => setSeasonalTheme(item.id)}
+                        className={cn(
+                          'text-left p-4 rounded-3xl border-2 bg-card transition-all cursor-pointer flex flex-col justify-between gap-3 group hover:-translate-y-0.5',
+                          isSelected
+                            ? 'border-accent shadow-lg shadow-accent/15 ring-2 ring-accent/15'
+                            : 'border-border-subtle hover:border-accent/40'
+                        )}
+                      >
+                        <div>
+                          {/* Mini Gradient Preview Bar */}
+                          <div className={cn('h-12 rounded-2xl bg-gradient-to-r p-3 flex items-center justify-between mb-3 shadow-inner', item.bannerGradient)}>
+                            <span className="text-2xl drop-shadow-sm">{item.emoji}</span>
+                            <div className="flex items-center gap-1">
+                              {item.swatches.map((hex, i) => (
+                                <span
+                                  key={i}
+                                  className="w-4 h-4 rounded-full border border-white/70 shadow-xs"
+                                  style={{ backgroundColor: hex }}
+                                />
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-sm font-black text-text-main">
+                              {item.label[language] || item.label.fr}
+                            </span>
+                            {isSelected && <CheckCircle2 className="w-4 h-4 text-accent shrink-0" />}
+                          </div>
+                          <p className="text-[11px] text-text-secondary font-medium mt-1 leading-relaxed">
+                            {item.subtitle[language] || item.subtitle.fr}
+                          </p>
+                        </div>
+
+                        {item.invoiceGreeting && (
+                          <span className="inline-flex items-center gap-1 text-[9px] font-black uppercase tracking-wider text-amber-600 dark:text-amber-400 bg-amber-500/10 px-2 py-1 rounded-lg w-fit">
+                            <FileText className="w-3 h-3" />
+                            {language === 'ar' ? 'مع تهنئة في الفاتورة' : 'Vœux sur Facture PDF'}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
+
+          {/* Pro Display Options */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <label className="p-5 rounded-3xl bg-card border border-border-subtle flex items-center justify-between gap-4 cursor-pointer hover:border-accent/40 transition-all">
+              <div className="space-y-0.5">
+                <div className="text-sm font-black text-text-main flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-accent" />
+                  {language === 'ar' ? 'تأثيرات وزخارف بصرية خفيفة' : 'Décorations & Effets Visuels Subtils'}
+                </div>
+                <p className="text-xs text-text-secondary font-medium">
+                  {language === 'ar'
+                    ? 'فوانيس رمضان، زخرفة الزليج، أوراق الخريف، ورسالة الترحيب في الأعلى'
+                    : 'Lanternes de Ramadan, motifs Zellige, feuilles d\'automne et bandeau d\'accueil'}
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={seasonalEffects}
+                onChange={(e) => setSeasonalEffects(e.target.checked)}
+                className="w-5 h-5 accent-emerald-600 rounded cursor-pointer shrink-0"
+              />
+            </label>
+
+            <label className="p-5 rounded-3xl bg-card border border-border-subtle flex items-center justify-between gap-4 cursor-pointer hover:border-accent/40 transition-all">
+              <div className="space-y-0.5">
+                <div className="text-sm font-black text-text-main flex items-center gap-2">
+                  <FileText className="w-4 h-4 text-accent" />
+                  {language === 'ar' ? 'إضافة تهنئة المناسبة في أسفل الفواتير PDF' : 'Vœux de Fête en Bas des Factures PDF'}
+                </div>
+                <p className="text-xs text-text-secondary font-medium">
+                  {language === 'ar'
+                    ? 'تظهر تلقائياً عبارة تهنئة أنيقة في أسفل فواتير الزبناء خلال رمضان والأعياد'
+                    : 'Ajoute automatiquement un message élégant sur les factures clients durant Ramadan & les Aïds'}
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={seasonalInvoiceGreeting}
+                onChange={(e) => setSeasonalInvoiceGreeting(e.target.checked)}
+                className="w-5 h-5 accent-emerald-600 rounded cursor-pointer shrink-0"
+              />
+            </label>
           </div>
         </motion.div>
       )}

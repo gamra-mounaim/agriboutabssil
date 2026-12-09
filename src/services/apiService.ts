@@ -214,7 +214,8 @@ export const api = {
   markNotificationRead: async (id) => post(`${API_URL}/notifications/${id}/read`, {}),
   markAllNotificationsRead: async () => post(`${API_URL}/notifications/read-all`, {}),
   
-  // Settings
+  // Settings & Seasonal Theme
+  getPublicTheme: async () => get(`${API_URL}/theme/public`),
   getSettings: async () => get(`${API_URL}/settings`),
   updateSettings: async (settings) => post(`${API_URL}/settings`, settings)
 };

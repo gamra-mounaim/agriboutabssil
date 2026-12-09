@@ -58,6 +58,13 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import { Logo } from './components/Logo';
 import { GlobalAlerts } from './components/GlobalAlerts';
+import { SeasonalAmbientLayer, SeasonalHeaderPill, SeasonalLoginBadge } from './components/SeasonalDecorations';
+import {
+  ResolvedSeasonalTheme,
+  SEASONAL_THEMES,
+  resolveSeasonalTheme,
+  applySeasonalThemeToDOM
+} from './utils/seasonalTheme';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 import { 
@@ -129,6 +136,19 @@ export default function App() {
   const [backingUpToDrive, setBackingUpToDrive] = useState(false);
   const [currentUserRole, setCurrentUserRole] = useState<'admin' | 'staff'>('staff');
   const [theme, setTheme] = useState<'light' | 'dark'>((localStorage.getItem('theme') as 'light' | 'dark') || 'light');
+  const [seasonalConfig, setSeasonalConfig] = useState<{ theme: ResolvedSeasonalTheme; effects: boolean }>(() => {
+    try {
+      const cached = localStorage.getItem('seasonal_theme_cache');
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        return {
+          theme: resolveSeasonalTheme(parsed.seasonalTheme),
+          effects: parsed.seasonalEffects !== false
+        };
+      }
+    } catch {}
+    return { theme: resolveSeasonalTheme('auto'), effects: true };
+  });
   const [isChangePasswordOpen, setIsChangePasswordOpen] = useState(false);
   const [oldPassword, setOldPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -267,6 +287,62 @@ export default function App() {
     }
     localStorage.setItem('theme', theme);
   }, [theme]);
+
+  // Apply active seasonal theme to DOM
+  useEffect(() => {
+    applySeasonalThemeToDOM(seasonalConfig.theme, seasonalConfig.effects);
+  }, [seasonalConfig]);
+
+  // Fetch public seasonal theme on boot (for Login screen branding before auth)
+  useEffect(() => {
+    let active = true;
+    api.getPublicTheme()
+      .then((res: any) => {
+        if (!active || !res) return;
+        const resolved = resolveSeasonalTheme(res.seasonalTheme);
+        const effects = res.seasonalEffects !== false;
+        setSeasonalConfig({ theme: resolved, effects });
+        try {
+          localStorage.setItem('seasonal_theme_cache', JSON.stringify({
+            seasonalTheme: res.seasonalTheme || 'auto',
+            seasonalEffects: effects,
+            seasonalInvoiceGreeting: res.seasonalInvoiceGreeting !== false
+          }));
+        } catch {}
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, []);
+
+  // Sync seasonal theme whenever authenticated settings load or change
+  useEffect(() => {
+    if (!settings) return;
+    const pref = settings.seasonalTheme ?? (settings as any).seasonal_theme;
+    const eff = (settings.seasonalEffects ?? (settings as any).seasonal_effects) !== false;
+    if (pref !== undefined) {
+      const resolved = resolveSeasonalTheme(pref);
+      setSeasonalConfig({ theme: resolved, effects: eff });
+      try {
+        localStorage.setItem('seasonal_theme_cache', JSON.stringify({
+          seasonalTheme: pref,
+          seasonalEffects: eff,
+          seasonalInvoiceGreeting: (settings.seasonalInvoiceGreeting ?? (settings as any).seasonal_invoice_greeting) !== false
+        }));
+      } catch {}
+    }
+  }, [settings]);
+
+  // Listen to live preview changes from Settings Theme Studio
+  useEffect(() => {
+    const onPreview = (e: Event) => {
+      const detail = (e as CustomEvent).detail;
+      if (detail?.theme) {
+        setSeasonalConfig({ theme: detail.theme, effects: detail.effects !== false });
+      }
+    };
+    window.addEventListener('seasonal_theme_preview', onPreview);
+    return () => window.removeEventListener('seasonal_theme_preview', onPreview);
+  }, []);
 
   useEffect(() => {
     document.documentElement.dir = language === 'ar' ? 'rtl' : 'ltr';
@@ -623,11 +699,18 @@ export default function App() {
         <div className="absolute inset-0 bg-gradient-to-b from-black/25 via-transparent to-black/45 pointer-events-none" />
 
         {/* Modern Ambient Background Glows */}
-        <div className="absolute top-[-15%] left-[-10%] w-[50vw] h-[50vw] bg-accent/20 rounded-full mix-blend-screen filter blur-[100px] opacity-60 animate-pulse-slow pointer-events-none"></div>
-        <div className="absolute bottom-[-15%] right-[-10%] w-[50vw] h-[50vw] bg-blue-500/20 rounded-full mix-blend-screen filter blur-[100px] opacity-60 pointer-events-none"></div>
+        <SeasonalAmbientLayer themeId={seasonalConfig.theme} enabled={seasonalConfig.effects} />
+        <div
+          className="absolute top-[-15%] left-[-10%] w-[50vw] h-[50vw] rounded-full mix-blend-screen filter blur-[100px] opacity-65 animate-pulse-slow pointer-events-none transition-colors duration-700"
+          style={{ backgroundColor: SEASONAL_THEMES[seasonalConfig.theme].orbPrimary }}
+        />
+        <div
+          className="absolute bottom-[-15%] right-[-10%] w-[50vw] h-[50vw] rounded-full mix-blend-screen filter blur-[100px] opacity-65 pointer-events-none transition-colors duration-700"
+          style={{ backgroundColor: SEASONAL_THEMES[seasonalConfig.theme].orbSecondary }}
+        />
         
         <div className="w-full max-w-md space-y-8 bg-white/90 dark:bg-slate-900/90 backdrop-blur-2xl p-10 rounded-[2.5rem] border border-white/40 dark:border-white/10 shadow-[0_20px_60px_rgba(0,0,0,0.4)] relative z-10 group">
-          <div className="absolute top-0 left-0 w-full h-1.5 bg-gradient-to-r from-emerald-600 via-emerald-500 to-teal-400 opacity-70 group-hover:opacity-100 transition-opacity duration-500 rounded-t-[2.5rem]" />
+          <div className={cn("absolute top-0 left-0 w-full h-1.5 bg-gradient-to-r opacity-85 group-hover:opacity-100 transition-all duration-500 rounded-t-[2.5rem]", SEASONAL_THEMES[seasonalConfig.theme].loginBarGradient)} />
           
           <div className="text-center space-y-4">
             <div className="inline-flex p-3 rounded-2xl bg-white border border-border-subtle mb-2 overflow-hidden w-48 h-20 items-center justify-center shadow-xl mx-auto group-hover:scale-105 transition-transform duration-500 ease-out">
@@ -636,6 +719,7 @@ export default function App() {
             <p className="text-text-secondary text-[10px] font-bold uppercase tracking-[0.2em] mt-2 bg-text-secondary/5 py-1.5 px-4 rounded-full inline-block border border-border-subtle backdrop-blur-sm">
               {t.tagline}
             </p>
+            <SeasonalLoginBadge themeId={seasonalConfig.theme} language={language} enabled={seasonalConfig.effects} />
           </div>
 
           <form onSubmit={handleTraditionalLogin} className="space-y-6 mt-8">
@@ -692,22 +776,40 @@ export default function App() {
         className="absolute inset-0 bg-cover bg-center bg-no-repeat opacity-[0.07] dark:opacity-[0.09] pointer-events-none filter brightness-95 contrast-110 z-0"
         style={{ backgroundImage: `url('/agri-bg-ambient.jpg')` }}
       />
-      {/* Ambient Glassmorphism Background Orbs */}
-      <div className="absolute top-[-20%] left-[-10%] w-[50vw] h-[50vw] bg-accent/20 rounded-full mix-blend-multiply dark:mix-blend-screen filter blur-[120px] opacity-60 animate-pulse-slow pointer-events-none z-0" />
-      <div className="absolute bottom-[-20%] right-[-10%] w-[50vw] h-[50vw] bg-blue-500/20 rounded-full mix-blend-multiply dark:mix-blend-screen filter blur-[120px] opacity-60 pointer-events-none z-0" />
-      <div className="absolute top-[20%] right-[20%] w-[30vw] h-[30vw] bg-emerald-500/10 rounded-full mix-blend-multiply dark:mix-blend-screen filter blur-[100px] opacity-50 pointer-events-none z-0" />
+      {/* Ambient Glassmorphism Background Orbs (Adapt to Active Seasonal Theme) */}
+      <SeasonalAmbientLayer themeId={seasonalConfig.theme} enabled={seasonalConfig.effects} />
+      <div
+        className="absolute top-[-20%] left-[-10%] w-[50vw] h-[50vw] rounded-full mix-blend-multiply dark:mix-blend-screen filter blur-[120px] opacity-60 animate-pulse-slow pointer-events-none z-0 transition-colors duration-700"
+        style={{ backgroundColor: SEASONAL_THEMES[seasonalConfig.theme].orbPrimary }}
+      />
+      <div
+        className="absolute bottom-[-20%] right-[-10%] w-[50vw] h-[50vw] rounded-full mix-blend-multiply dark:mix-blend-screen filter blur-[120px] opacity-60 pointer-events-none z-0 transition-colors duration-700"
+        style={{ backgroundColor: SEASONAL_THEMES[seasonalConfig.theme].orbSecondary }}
+      />
+      <div className="absolute top-[20%] right-[20%] w-[30vw] h-[30vw] bg-accent/10 rounded-full mix-blend-multiply dark:mix-blend-screen filter blur-[100px] opacity-50 pointer-events-none z-0" />
 
       {/* Sidebar */}
       <aside className="w-20 md:w-[285px] border-r border-slate-200/80 dark:border-slate-800/80 flex flex-col bg-white/90 dark:bg-slate-900/90 backdrop-blur-2xl shadow-[6px_0_32px_rgba(15,23,42,0.04)] dark:shadow-[6px_0_32px_rgba(0,0,0,0.3)] z-50 relative select-none h-full">
         
         {/* Top Branded Header */}
         <div className="p-3.5 border-b border-slate-200/70 dark:border-slate-800/70 bg-white/50 dark:bg-slate-900/50">
-          <div className="bg-white dark:bg-slate-800 rounded-2xl p-2.5 border border-emerald-500/25 shadow-xs flex items-center justify-between overflow-hidden">
+          <div className="bg-white dark:bg-slate-800 rounded-2xl p-2.5 border border-accent/30 shadow-xs flex items-center justify-between overflow-hidden transition-colors duration-500">
             <div className="h-10 flex items-center overflow-hidden">
               <Logo className="h-8 w-auto max-w-full object-contain" />
             </div>
-            <span className="hidden md:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 shadow-2xs">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+            <span
+              onClick={() => canAccess('settings') && setView('settings')}
+              title={SEASONAL_THEMES[seasonalConfig.theme].label[language]}
+              className={cn(
+                "hidden md:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-accent/10 text-accent border border-accent/30 shadow-2xs transition-colors",
+                canAccess('settings') && "cursor-pointer hover:bg-accent/20"
+              )}
+            >
+              {seasonalConfig.theme !== 'default' ? (
+                <span className="text-xs leading-none">{SEASONAL_THEMES[seasonalConfig.theme].emoji}</span>
+              ) : (
+                <span className="w-1.5 h-1.5 rounded-full bg-accent animate-pulse"></span>
+              )}
               PRO 3.5
             </span>
           </div>
@@ -1027,11 +1129,12 @@ export default function App() {
           )}
         </AnimatePresence>
 
-        <header className="h-20 flex items-center justify-between px-12">
-          <div className={cn("flex items-center gap-4", language === 'ar' ? "order-2" : "order-1")}>
-            <h2 className="text-2xl font-bold tracking-tight text-text-main capitalize">
+        <header className="h-20 flex items-center justify-between px-12 gap-4">
+          <div className={cn("flex items-center gap-4 min-w-0", language === 'ar' ? "order-2" : "order-1")}>
+            <h2 className="text-2xl font-bold tracking-tight text-text-main capitalize truncate">
               {t[view as keyof typeof t] || view}
             </h2>
+            <SeasonalHeaderPill themeId={seasonalConfig.theme} language={language} enabled={seasonalConfig.effects} />
           </div>
 
           <div className={cn("flex items-center gap-6", language === 'ar' ? "order-1" : "order-2")}>

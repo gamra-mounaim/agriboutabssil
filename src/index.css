@@ -157,4 +157,201 @@ button:active {
   unicode-bidi: isolate !important;
 }
 
+/* ============================================================================
+   SEASONAL & OCCASIONS THEME ENGINE (Light + Dark High-Contrast Palettes)
+   ============================================================================ */
+
+/* 🌙 Ramadan — Warm Gold & Royal Emerald */
+:root[data-seasonal-theme="ramadan"] {
+  --bg-base: #faf8f2;
+  --sidebar: #fffdf7;
+  --accent: #b45309;
+  --accent-hover: #92400e;
+  --border-subtle: #ebe3cf;
+  --card: #ffffff;
+}
+.dark[data-seasonal-theme="ramadan"] {
+  --bg-base: #0a1118;
+  --sidebar: #070c12;
+  --accent: #f59e0b;
+  --accent-hover: #d97706;
+  --border-subtle: #2d3440;
+  --card: #131d27;
+}
+
+/* ✨ Eid Al-Fitr — Festive Emerald & Champagne Gold */
+:root[data-seasonal-theme="eid_fitr"] {
+  --bg-base: #f2f9f6;
+  --sidebar: #ffffff;
+  --accent: #047857;
+  --accent-hover: #065f46;
+  --border-subtle: #d6ebe1;
+  --card: #ffffff;
+}
+.dark[data-seasonal-theme="eid_fitr"] {
+  --bg-base: #081512;
+  --sidebar: #050f0d;
+  --accent: #10b981;
+  --accent-hover: #059669;
+  --border-subtle: #1f3b33;
+  --card: #11241f;
+}
+
+/* 🌟 Eid Al-Adha — Regal Amber & Forest Emerald */
+:root[data-seasonal-theme="eid_adha"] {
+  --bg-base: #fbf7f0;
+  --sidebar: #fffdf9;
+  --accent: #c2410c;
+  --accent-hover: #9a3412;
+  --border-subtle: #eee1ce;
+  --card: #ffffff;
+}
+.dark[data-seasonal-theme="eid_adha"] {
+  --bg-base: #13110e;
+  --sidebar: #0d0b09;
+  --accent: #f59e0b;
+  --accent-hover: #d97706;
+  --border-subtle: #383026;
+  --card: #1f1b16;
+}
+
+/* 🌸 Spring — Fresh Agricultural Meadow */
+:root[data-seasonal-theme="spring"] {
+  --bg-base: #f2fbf4;
+  --sidebar: #ffffff;
+  --accent: #16a34a;
+  --accent-hover: #15803d;
+  --border-subtle: #d8efde;
+  --card: #ffffff;
+}
+.dark[data-seasonal-theme="spring"] {
+  --bg-base: #0b1610;
+  --sidebar: #070f0b;
+  --accent: #22c55e;
+  --accent-hover: #16a34a;
+  --border-subtle: #233b2c;
+  --card: #13241a;
+}
+
+/* ☀️ Summer — Golden Sun & Harvest */
+:root[data-seasonal-theme="summer"] {
+  --bg-base: #fcf9f0;
+  --sidebar: #fffef9;
+  --accent: #d97706;
+  --accent-hover: #b45309;
+  --border-subtle: #efe5cc;
+  --card: #ffffff;
+}
+.dark[data-seasonal-theme="summer"] {
+  --bg-base: #14120c;
+  --sidebar: #0d0b07;
+  --accent: #f59e0b;
+  --accent-hover: #d97706;
+  --border-subtle: #3c3422;
+  --card: #211d14;
+}
+
+/* 🍂 Autumn — Warm Terracotta & Earth */
+:root[data-seasonal-theme="autumn"] {
+  --bg-base: #faf4ef;
+  --sidebar: #fffcfa;
+  --accent: #c2410c;
+  --accent-hover: #9a3412;
+  --border-subtle: #ecdcd1;
+  --card: #ffffff;
+}
+.dark[data-seasonal-theme="autumn"] {
+  --bg-base: #16110e;
+  --sidebar: #0f0b09;
+  --accent: #ea580c;
+  --accent-hover: #c2410c;
+  --border-subtle: #3e2e24;
+  --card: #231a15;
+}
+
+/* ❄️ Winter — Crisp Calm Blue & Slate */
+:root[data-seasonal-theme="winter"] {
+  --bg-base: #f1f7fc;
+  --sidebar: #ffffff;
+  --accent: #0284c7;
+  --accent-hover: #0369a1;
+  --border-subtle: #d6e6f2;
+  --card: #ffffff;
+}
+.dark[data-seasonal-theme="winter"] {
+  --bg-base: #0b1320;
+  --sidebar: #070d16;
+  --accent: #38bdf8;
+  --accent-hover: #0ea5e9;
+  --border-subtle: #22354d;
+  --card: #132033;
+}
+
+/* 🇲🇦 Moroccan National Holidays — Crimson & Emerald */
+:root[data-seasonal-theme="national"] {
+  --bg-base: #fbf4f4;
+  --sidebar: #ffffff;
+  --accent: #b91c1c;
+  --accent-hover: #991b1b;
+  --border-subtle: #edd8d8;
+  --card: #ffffff;
+}
+.dark[data-seasonal-theme="national"] {
+  --bg-base: #160e10;
+  --sidebar: #0f090b;
+  --accent: #ef4444;
+  --accent-hover: #dc2626;
+  --border-subtle: #40262b;
+  --card: #231619;
+}
+
+/* Subtle GPU-Only Seasonal Animations (Zero Layout Thrashing) */
+@keyframes seasonal-sway {
+  0%, 100% { transform: rotate(-3.5deg); }
+  50% { transform: rotate(3.5deg); }
+}
+
+@keyframes seasonal-float {
+  0%, 100% { transform: translateY(0px) rotate(0deg); opacity: 0.72; }
+  50% { transform: translateY(-7px) rotate(6deg); opacity: 1; }
+}
+
+@keyframes seasonal-twinkle {
+  0%, 100% { opacity: 0.35; transform: scale(0.92); }
+  50% { opacity: 1; transform: scale(1.12); }
+}
+
+@keyframes seasonal-drift {
+  0% { transform: translate3d(0, -10px, 0) rotate(0deg); opacity: 0; }
+  15% { opacity: 0.55; }
+  85% { opacity: 0.45; }
+  100% { transform: translate3d(28px, 110px, 0) rotate(140deg); opacity: 0; }
+}
+
+.animate-seasonal-sway {
+  transform-origin: top center;
+  animation: seasonal-sway 5.5s ease-in-out infinite;
+}
+
+.animate-seasonal-float {
+  animation: seasonal-float 6s ease-in-out infinite;
+}
+
+.animate-seasonal-twinkle {
+  animation: seasonal-twinkle 3.6s ease-in-out infinite;
+}
+
+.animate-seasonal-drift {
+  animation: seasonal-drift 11s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-seasonal-sway,
+  .animate-seasonal-float,
+  .animate-seasonal-twinkle,
+  .animate-seasonal-drift {
+    animation: none !important;
+  }
+}
+
 

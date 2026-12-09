@@ -11,6 +11,7 @@ export const formatNumber = (val: any) => {
 };
 import autoTable from 'jspdf-autotable';
 import { SHOP_DETAILS } from '../constants';
+import { resolveSeasonalTheme, SEASONAL_THEMES } from '../utils/seasonalTheme';
 import { translations } from '../translations';
 
 interface InvoiceItem {
@@ -460,12 +461,16 @@ export const generateInvoicePDF = (data: InvoiceData, language: string = 'en', s
       { align: 'center' }
     );
 
-    // Line 2: Professional appreciation and partnership
+    // Line 2: Professional appreciation (or active seasonal/Eid/Ramadan greeting when enabled)
+    const activeSeasonalId = resolveSeasonalTheme(settings?.seasonalTheme ?? settings?.seasonal_theme);
+    const seasonalInvoiceGreetingEnabled = (settings?.seasonalInvoiceGreeting ?? settings?.seasonal_invoice_greeting) !== false;
+    const seasonalFooterLine = seasonalInvoiceGreetingEnabled ? SEASONAL_THEMES[activeSeasonalId]?.invoiceGreeting : null;
+
     doc.setFontSize(7.5);
     doc.setFont('helvetica', 'italic');
-    doc.setTextColor(100, 116, 139);
+    doc.setTextColor(seasonalFooterLine ? 180 : 100, seasonalFooterLine ? 83 : 116, seasonalFooterLine ? 9 : 139);
     doc.text(
-      "Merci pour votre confiance ! AGRI BOUTABSSIL, votre partenaire pour l'excellence agricole.",
+      seasonalFooterLine || "Merci pour votre confiance ! AGRI BOUTABSSIL, votre partenaire pour l'excellence agricole.",
       pageWidth / 2,
       pageHeight - 9,
       { align: 'center' }

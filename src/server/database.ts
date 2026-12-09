@@ -276,6 +276,10 @@ export async function initDb() {
       shop_name TEXT,
       shop_address TEXT,
       shop_phone TEXT,
+      auto_backup BOOLEAN DEFAULT TRUE,
+      seasonal_theme TEXT DEFAULT 'auto',
+      seasonal_effects BOOLEAN DEFAULT TRUE,
+      seasonal_invoice_greeting BOOLEAN DEFAULT TRUE,
       updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
 
@@ -401,6 +405,16 @@ export async function initDb() {
 
   try {
     await db.prepare('ALTER TABLE suppliers ADD COLUMN due_date TEXT').run();
+  } catch (e) {}
+
+  try {
+    await db.prepare("ALTER TABLE settings ADD COLUMN IF NOT EXISTS seasonal_theme TEXT DEFAULT 'auto'").run();
+  } catch (e) {}
+  try {
+    await db.prepare('ALTER TABLE settings ADD COLUMN IF NOT EXISTS seasonal_effects BOOLEAN DEFAULT TRUE').run();
+  } catch (e) {}
+  try {
+    await db.prepare('ALTER TABLE settings ADD COLUMN IF NOT EXISTS seasonal_invoice_greeting BOOLEAN DEFAULT TRUE').run();
   } catch (e) {}
 
   try {
