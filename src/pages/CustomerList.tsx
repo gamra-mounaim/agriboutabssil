@@ -25,7 +25,7 @@ export default function CustomerList() {
 
   const profile = appUsers?.find((u: any) => u.id === (user?.id || (user as any)?.uid));
   const isGamraAdmin = user?.username?.toLowerCase() === 'gamra' || user?.id === 'admin' || profile?.username?.toLowerCase() === 'gamra' || profile?.id === 'admin' || user?.role === 'admin' || profile?.role === 'admin';
-  const canViewProfits = isGamraAdmin || profile?.role === 'admin' || profile?.role === 'manager' || profile?.permissions?.profits !== false;
+  const canViewProfits = isGamraAdmin || profile?.role === 'admin' || profile?.role === 'manager' || profile?.permissions?.profits === true || user?.permissions?.profits === true;
 
   useEffect(() => {
     onRefresh();
@@ -217,8 +217,8 @@ export default function CustomerList() {
   const handleReturnSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!returnModal || !returnProductId || !returnQty || !returnPrice || isSubmittingReturn) return;
-    const qtyVal = parseInt(returnQty);
-    const priceVal = parseFloat(returnPrice);
+    const qtyVal = parseFloat(String(returnQty).replace(',', '.'));
+    const priceVal = parseFloat(String(returnPrice).replace(',', '.'));
     if (isNaN(qtyVal) || qtyVal <= 0 || isNaN(priceVal) || priceVal < 0) return;
 
     setIsSubmittingReturn(true);
@@ -228,8 +228,7 @@ export default function CustomerList() {
         qty: qtyVal,
         price: priceVal,
         action: returnAction,
-        description: returnDescription.trim(),
-        actor: user?.username || 'System'
+        description: returnDescription.trim()
       });
       
       setMessage({ text: t.returnSuccess || "Return recorded successfully.", type: 'success' });
@@ -244,13 +243,13 @@ export default function CustomerList() {
       
       onRefresh();
       
-      // Refresh current customer history and profile so UI stays in sync
+      // Refresh current customer history and profile so UI stays in sync with DB (do not clamp negative credit)
       if (selectedCustomer?.id === returnModal.customer.id) {
-        const totalVal = qtyVal * priceVal;
+        const totalVal = Math.round(qtyVal * priceVal * 100) / 100;
         if (returnAction === 'debt') {
           setSelectedCustomer({
             ...selectedCustomer,
-            debt: Math.max(0, selectedCustomer.debt - totalVal)
+            debt: Math.round((Number(selectedCustomer.debt || 0) - totalVal) * 100) / 100
           });
         }
         loadHistory(selectedCustomer.id);
@@ -279,14 +278,15 @@ export default function CustomerList() {
     e.preventDefault();
     if (!selectedCustomer) return;
     try {
+      // Do NOT send stale debt from profile edit form (prevents reverting concurrent payments!)
       await api.updateCustomer(selectedCustomer.id, {
-        ...editForm,
-        debt: selectedCustomer.debt
+        ...editForm
       });
       setIsEditingProfile(false);
       onRefresh();
+      const latest = customers.find(c => c.id === selectedCustomer.id) || selectedCustomer;
       setSelectedCustomer({ 
-        ...selectedCustomer, 
+        ...latest, 
         ...editForm, 
         dueDate: editForm.due_date 
       });
@@ -365,9 +365,9 @@ export default function CustomerList() {
     }
   }, [returnModal]);
 
-  // ── Executive KPI Calculations ──
-  const customersWithDebt = useMemo(() => customers.filter(c => (Number(c.debt) || 0) > 0), [customers]);
-  const totalDebt = useMemo(() => customers.reduce((sum, c) => sum + (Number(c.debt) || 0), 0), [customers]);
+  // ── Executive KPI Calculations (sum positive receivables separately from customer credits) ──
+  const customersWithDebt = useMemo(() => customers.filter(c => (Number(c.debt) || 0) > 0.005), [customers]);
+  const totalDebt = useMemo(() => customers.reduce((sum, c) => sum + Math.max(0, Number(c.debt) || 0), 0), [customers]);
   const totalProfits = useMemo(() => customers.reduce((sum, c) => sum + (Number(c.totalProfit) || 0), 0), [customers]);
   const totalSales = useMemo(() => customers.reduce((sum, c) => sum + (Number(c.totalSpent) || 0), 0), [customers]);
 
@@ -405,7 +405,10 @@ export default function CustomerList() {
   }, [checks]);
 
   const pendingChecks = useMemo(() => {
-    return customerChecks.filter((c: any) => c.checkStatus === 'PENDING' || c.status === 'PENDING');
+    return customerChecks.filter((c: any) => {
+      const st = String(c.checkStatus || c.status || 'PENDING').toUpperCase();
+      return st === 'PENDING' || st === 'EN_ATTENTE';
+    });
   }, [customerChecks]);
 
   const pendingChecksTotal = useMemo(() => {
@@ -488,7 +491,10 @@ export default function CustomerList() {
         const match = item.description.match(/facture #(\d+)/i);
         if (match) {
           const invoiceNum = match[1];
-          const matchingSale = customerHistory.find(h => h.type === 'SALE' && (String(h.invoice_number) === String(invoiceNum) || h.description?.includes('Sale #' + invoiceNum) || h.description?.includes('Facture #' + invoiceNum)));
+          const matchingSale = customerHistory.find(h =>
+            h.type === 'SALE' &&
+            (String(h.invoiceNumber || h.invoice_number) === String(invoiceNum) || h.description?.includes('Sale #' + invoiceNum) || h.description?.includes('Facture #' + invoiceNum))
+          );
           if (matchingSale) {
             return false;
           }
@@ -734,7 +740,8 @@ export default function CustomerList() {
               </div>
             </div>
 
-            {/* KPI 3: Bénéfice Cumulé */}
+            {/* KPI 3: Bénéfice Cumulé (gated behind canViewProfits) */}
+            {canViewProfits && (
             <div className="bg-card border border-border-subtle rounded-3xl p-5 sm:p-6 shadow-xs relative overflow-hidden group hover:border-teal-500/40 transition-all flex flex-col justify-between">
               <div className="flex items-center justify-between mb-3">
                 <span className="text-[11px] font-black uppercase tracking-widest text-teal-700 dark:text-teal-300">
@@ -756,6 +763,7 @@ export default function CustomerList() {
                 </div>
               </div>
             </div>
+            )}
 
             {/* KPI 4: Chèques Clients */}
             <div className="bg-card border border-border-subtle rounded-3xl p-5 sm:p-6 shadow-xs relative overflow-hidden group hover:border-indigo-500/40 transition-all flex flex-col justify-between">
@@ -1857,9 +1865,9 @@ export default function CustomerList() {
                                            </span>
                                          );
                                        })()}
-                                       {item.payment_method === 'CHECK' && (
+                                       {String((item as any).paymentMethod || item.payment_method || '').toUpperCase() === 'CHECK' && (
                                          <span className="inline-flex items-center gap-1 bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 px-2 py-0.5 rounded-md text-[10px] font-bold">
-                                           <CreditCard className="w-3 h-3" /> {t.check} #{item.check_number || '---'}
+                                           <CreditCard className="w-3 h-3" /> {t.check} #{(item as any).checkNumber || item.check_number || '---'}
                                          </span>
                                        )}
                                        {Number(item.discount || 0) > 0 && (
@@ -1876,9 +1884,9 @@ export default function CustomerList() {
                                          {' · '}
                                          {new Date(item.date).toLocaleTimeString(language === 'ar' ? 'ar-MA' : 'fr-FR', { hour: '2-digit', minute: '2-digit' })}
                                        </span>
-                                       {(item as any).check_owner && (
+                                       {((item as any).checkOwner || (item as any).check_owner) && (
                                          <span className="opacity-80">
-                                           • {(item as any).check_owner}
+                                           • {(item as any).checkOwner || (item as any).check_owner}
                                          </span>
                                        )}
                                      </div>
@@ -1989,9 +1997,12 @@ export default function CustomerList() {
                                                 clientPhone: selectedCustomer?.phone,
                                                 clientAddress: selectedCustomer?.address,
                                                 staffName: staffName,
-                                                paymentMethod: (sale?.paymentMethod || (item as any).payment_method || (item as any).paymentMethod)?.toUpperCase(),
-                                                checkNumber: sale?.checkNumber || (item as any).check_number,
-                                                checkOwner: sale?.checkOwner || (item as any).check_owner
+                                                paymentMethod: (sale?.paymentMethod || (item as any).paymentMethod || (item as any).payment_method)?.toUpperCase(),
+                                                cashAmount: sale?.cashAmount ?? (item as any).cashAmount,
+                                                checkAmount: sale?.checkAmount ?? (item as any).checkAmount,
+                                                debtAmount: sale?.debtAmount ?? (item as any).debtAmount,
+                                                checkNumber: sale?.checkNumber || (item as any).checkNumber || (item as any).check_number,
+                                                checkOwner: sale?.checkOwner || (item as any).checkOwner || (item as any).check_owner
                                               }, language, settings);
                                             } catch (e) {
                                               console.error("Print error:", e);
@@ -2004,10 +2015,10 @@ export default function CustomerList() {
                                              date: item.date, 
                                              description: item.description, 
                                              saleId: item.id, 
-                                             paymentMethod: (item as any).payment_method, 
-                                             checkNumber: (item as any).check_number, 
-                                             checkOwner: (item as any).check_owner, 
-                                             checkDueDate: (item as any).check_due_date 
+                                             paymentMethod: (item as any).paymentMethod || (item as any).payment_method, 
+                                             checkNumber: (item as any).checkNumber || (item as any).check_number, 
+                                             checkOwner: (item as any).checkOwner || (item as any).check_owner, 
+                                             checkDueDate: (item as any).checkDueDate || (item as any).check_due_date 
                                            }, language, settings);
                                          }
                                        }}
@@ -2031,7 +2042,16 @@ export default function CustomerList() {
                 <div className="p-5 sm:p-6 bg-slate-50/80 dark:bg-slate-900/60 border-t border-border-subtle flex flex-col gap-3">
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <button 
-                      onClick={() => generateStatementPDF({ entityName: selectedCustomer.name, remainingDebt: currentDebt, transactions: displayHistory, type: 'customer' }, language, settings)} 
+                      onClick={() => {
+                        // Use true credit-affecting ledger rows (DEBT + PAYMENT) so cash sales don't inflate statement debt
+                        const ledgerTransactions = customerHistory.filter(h => h.type === 'DEBT' || h.type === 'PAYMENT');
+                        generateStatementPDF({
+                          entityName: selectedCustomer.name,
+                          remainingDebt: currentDebt,
+                          transactions: ledgerTransactions.length > 0 ? ledgerTransactions : displayHistory,
+                          type: 'customer'
+                        }, language, settings);
+                      }} 
                       className="bg-white dark:bg-card border border-border-subtle text-text-main font-bold py-3 px-4 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 transition-all text-xs uppercase tracking-wider flex items-center justify-center gap-2 shadow-xs"
                     >
                       <Download className="w-4 h-4 text-accent" /> 
@@ -2406,7 +2426,8 @@ export default function CustomerList() {
                     <input 
                       required 
                       type="number" 
-                      min="1"
+                      min="0.01"
+                      step="any"
                       className="w-full bg-white border border-border-subtle rounded-xl py-3 px-4 text-xs font-bold focus:border-accent outline-none shadow-sm transition-all"
                       value={returnQty} 
                       onChange={e => setReturnQty(e.target.value)} 
@@ -2470,7 +2491,7 @@ export default function CustomerList() {
                   <div className="bg-bg-base p-4 rounded-2xl border border-border-subtle flex justify-between items-center animate-in fade-in slide-in-from-top-1">
                     <span className="text-[10px] font-black uppercase text-text-secondary tracking-wider">{t.total}:</span>
                     <span className="text-lg font-black text-accent">
-                      {formatNumber((parseInt(returnQty) * parseFloat(returnPrice)))} {t.currency}
+                      {formatNumber((parseFloat(String(returnQty).replace(',', '.')) || 0) * (parseFloat(String(returnPrice).replace(',', '.')) || 0))} {t.currency}
                     </span>
                   </div>
                 )}

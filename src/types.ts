@@ -103,6 +103,7 @@ export interface UserProfile {
   id: string;
   email: string;
   username?: string;
+  name?: string;
   role: 'admin' | 'staff' | 'manager';
   permissions?: {
     stock?: boolean;
@@ -124,6 +125,8 @@ export interface UserProfile {
     financialsTopDebtors?: boolean;
     manageInvoices?: boolean;
     cancelInvoices?: boolean;
+    damages?: boolean;
+    deleteProducts?: boolean;
   };
   createdAt: any;
 }
@@ -136,6 +139,7 @@ export interface Payment {
   date: string;
   staffId: string;
   payment_method?: string;
+  paymentMethod?: string;
   checkNumber?: string;
   checkOwner?: string;
   checkAmount?: number;
@@ -157,7 +161,7 @@ export type View = 'pos' | 'inventory' | 'customers' | 'suppliers' | 'history' |
 
 export interface TransactionRecord {
   id: string;
-  type: 'PAYMENT' | 'DEBT' | 'SALE';
+  type: 'PAYMENT' | 'DEBT' | 'SALE' | 'CHARGE' | 'DEBT_REDUCTION';
   amount: number;
   date: string;
   description: string;
@@ -170,6 +174,15 @@ export interface TransactionRecord {
   paymentMethod?: string;
   check_number?: string;
   checkNumber?: string;
+  check_owner?: string;
+  checkOwner?: string;
+  check_due_date?: string;
+  checkDueDate?: string;
+  check_status?: string;
+  checkStatus?: string;
+  cashAmount?: number;
+  checkAmount?: number;
+  debtAmount?: number;
 }
 
 export interface ActivityLog {
@@ -191,6 +204,9 @@ export interface CheckDoc {
   partyName: string;
   partyRole: 'customer' | 'supplier';
   type: 'sale' | 'payment' | 'supplier_payment';
+  checkStatus?: string;
+  status?: string;
+  checkDueDate?: string;
 }
 
 export interface Notification {

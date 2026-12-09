@@ -3,18 +3,45 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     
-    // 0. Global Safety Net
+    // 0. Global Safety Net — deny everything by default
     match /{document=**} {
       allow read, write: if false;
     }
 
     // --- Helper Primitives ---
-    function isSignedIn() { return request.auth != null; }
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function hasUserDoc() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userRole() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', 'staff');
+    }
+
+    function isStaff() {
+      return hasUserDoc() && userRole() in ['admin', 'manager', 'staff'];
+    }
+
     function isAdmin() { 
       return isSignedIn() && (
         request.auth.token.email == 'gamragb@gmail.com' ||
-        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', 'staff') == 'admin')
+        (hasUserDoc() && userRole() == 'admin')
       ); 
+    }
+
+    function isValidProduct(data) {
+      return data.name is string && data.name.size() > 0 && data.name.size() <= 200 &&
+             data.price is number && data.price >= 0 &&
+             data.qty is number && data.qty >= 0;
+    }
+
+    function isValidSale(data) {
+      return data.total is number && data.total >= 0 &&
+             data.items is list && data.items.size() > 0 && data.items.size() <= 200 &&
+             (!('staffId' in data) || data.staffId == request.auth.uid || isAdmin());
     }
 
     // --- Match Blocks ---
@@ -24,44 +51,59 @@ service cloud.firestore {
     }
 
     match /users/{userId} {
-      allow read: if isSignedIn();
+      allow get: if isAdmin() || (isSignedIn() && request.auth.uid == userId);
+      allow list: if isAdmin();
       allow create: if isAdmin();
-      allow update: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+      // Prevent self-escalation: users cannot alter their own role or permissions
+      allow update: if isAdmin() || (
+        isSignedIn() &&
+        request.auth.uid == userId &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'permissions'])
+      );
       allow delete: if isAdmin();
     }
 
     match /products/{productId} {
-      allow read: if isSignedIn();
-      allow create, update: if isSignedIn();
+      allow read: if isStaff();
+      allow create: if isAdmin() && isValidProduct(request.resource.data);
+      allow update: if (isAdmin() && isValidProduct(request.resource.data)) || (
+        isStaff() &&
+        isValidProduct(request.resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['qty', 'updatedAt'])
+      );
       allow delete: if isAdmin();
     }
 
     match /categories/{categoryId} {
-      allow read: if isSignedIn();
-      allow write: if isSignedIn();
+      allow read: if isStaff();
+      allow write: if isAdmin();
     }
 
     match /sales/{saleId} {
-      allow read: if isSignedIn();
-      allow create: if isSignedIn();
+      allow read: if isStaff();
+      allow create: if isStaff() && isValidSale(request.resource.data);
       allow update, delete: if isAdmin();
     }
 
     match /customers/{customerId} {
-      allow read: if isSignedIn();
-      allow create, update: if isSignedIn();
+      allow read: if isStaff();
+      allow create: if isStaff() && request.resource.data.name is string && request.resource.data.name.size() > 0;
+      allow update: if isAdmin() || (
+        isStaff() &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['debt'])
+      );
       allow delete: if isAdmin();
     }
     
     match /payments/{paymentId} {
-      allow read: if isSignedIn();
-      allow create: if isSignedIn();
+      allow read: if isStaff();
+      allow create: if isStaff() && request.resource.data.amount is number && request.resource.data.amount > 0;
       allow update, delete: if isAdmin();
     }
 
     match /charges/{chargeId} {
-      allow read: if isSignedIn();
-      allow create: if isSignedIn();
+      allow read: if isStaff();
+      allow create: if isAdmin();
       allow update, delete: if isAdmin();
     }
   }

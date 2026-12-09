@@ -155,7 +155,7 @@ export default function POS() {
         setMessage({ text: language === 'ar' ? "المنتج غير متوفر" : "Product out of stock", type: 'error' });
         return;
       }
-      const priceToUse = isFlahActive ? p.price * 1.1 : p.price;
+      const priceToUse = isFlahActive ? Math.round(p.price * 1.1 * 100) / 100 : p.price;
       setCart([...cart, { productId: p.id, name: p.name, price: priceToUse, qty: 1 }]);
       setOriginalPrices(prev => ({ ...prev, [p.id]: p.price }));
     }
@@ -178,18 +178,20 @@ export default function POS() {
     setCart(cart.filter(item => item.productId !== productId));
   };
 
-  const subtotal = cart.reduce((sum, item) => sum + (item.price * item.qty), 0);
-  const discountVal = parseFloat(discount) || 0;
-  const total = Math.max(0, subtotal - discountVal);
-  const cashReceived = parseFloat(receivedAmount) || 0;
-  const change = Math.max(0, cashReceived - total);
+  const round2 = (v: number) => Math.round((Number(v || 0) + Number.EPSILON) * 100) / 100;
+  const subtotal = round2(cart.reduce((sum, item) => sum + (Number(item.price) * Number(item.qty)), 0));
+  const rawDiscountVal = parseFloat(discount) || 0;
+  const discountVal = round2(Math.min(subtotal, Math.max(0, rawDiscountVal)));
+  const total = round2(Math.max(0, subtotal - discountVal));
+  const cashReceived = Math.max(0, parseFloat(receivedAmount) || 0);
+  const change = round2(Math.max(0, cashReceived - total));
 
   // Cost and margin analysis for loss prevention
-  const totalCost = cart.reduce((sum, item) => {
+  const totalCost = round2(cart.reduce((sum, item) => {
     const prod = products.find(p => p.id === item.productId);
-    const cost = (prod?.costPrice !== undefined && prod?.costPrice !== null) ? prod.costPrice : item.price;
-    return sum + (cost * item.qty);
-  }, 0);
+    const cost = (prod?.costPrice !== undefined && prod?.costPrice !== null && Number(prod.costPrice) > 0) ? Number(prod.costPrice) : Number(item.price);
+    return sum + (cost * Number(item.qty));
+  }, 0));
 
   const lossItems = cart.filter(item => {
     const prod = products.find(p => p.id === item.productId);
@@ -197,27 +199,65 @@ export default function POS() {
   });
 
   const isSellingAtLoss = (total < totalCost) || lossItems.length > 0;
-  const estimatedLoss = Math.max(0, totalCost - total);
+  const estimatedLoss = round2(Math.max(0, totalCost - total));
 
-  // Mixed payment values
-  const mixteCashVal = parseFloat(mixteCash) || 0;
-  const mixteCheckVal = parseFloat(mixteCheck) || 0;
-  const mixteDebtVal = Math.max(0, total - mixteCashVal - mixteCheckVal);
+  // Mixed payment values (clamped & rounded)
+  const rawMixteCash = parseFloat(mixteCash) || 0;
+  const rawMixteCheck = parseFloat(mixteCheck) || 0;
+  const mixteCashVal = round2(Math.max(0, rawMixteCash));
+  const mixteCheckVal = round2(Math.max(0, rawMixteCheck));
+  const mixteDebtVal = round2(Math.max(0, total - mixteCashVal - mixteCheckVal));
+
+  // Single check amount (partial check support)
+  const parsedSingleCheck = checkAmount ? round2(parseFloat(checkAmount)) : total;
+  const singleCheckDebtVal = paymentMethod === 'check' ? round2(Math.max(0, total - parsedSingleCheck)) : 0;
 
   const handleCheckoutInitiate = () => {
     if (cart.length === 0 || isCheckingOut) return;
+
+    if (rawDiscountVal < 0 || rawDiscountVal > subtotal + 0.005) {
+      setMessage({
+        text: language === 'ar' ? "قيمة التخفيض غير صالحة" : "La remise doit être comprise entre 0 et le sous-total.",
+        type: 'error'
+      });
+      return;
+    }
 
     if (paymentMethod === 'debt' && !selectedCustomerId) {
       setMessage({ text: language === 'ar' ? "يرجى تحديد الزبون للدفع بالكريدي" : "Veuillez sélectionner un client pour le crédit", type: 'error' });
       return;
     }
 
+    if (paymentMethod === 'check') {
+      if (isNaN(parsedSingleCheck) || parsedSingleCheck <= 0 || parsedSingleCheck > total + 0.01) {
+        setMessage({
+          text: language === 'ar' ? "مبلغ الشيك غير صالح" : "Le montant du chèque doit être supérieur à 0 et inférieur ou égal au total.",
+          type: 'error'
+        });
+        return;
+      }
+      if (singleCheckDebtVal > 0.005 && !selectedCustomerId) {
+        setMessage({
+          text: language === 'ar' ? "يرجى اختيار الزبون لتسجيل الباقي كدين (كريدي)" : "Veuillez sélectionner un client pour enregistrer le reste à payer (crédit).",
+          type: 'error'
+        });
+        return;
+      }
+    }
+
     if (paymentMethod === 'mixte') {
-      if (!selectedCustomerId) {
+      if (rawMixteCash < 0 || rawMixteCheck < 0) {
+        setMessage({
+          text: language === 'ar' ? "لا يمكن إدخال مبالغ سالبة في الدفع المختلط" : "Les montants Espèces / Chèque ne peuvent pas être négatifs.",
+          type: 'error'
+        });
+        return;
+      }
+      if (mixteDebtVal > 0.005 && !selectedCustomerId) {
         setMessage({ text: t.selectCustomerRequiredForMixte || "Veuillez sélectionner un client pour le paiement mixte.", type: 'error' });
         return;
       }
-      if (mixteCashVal + mixteCheckVal > total) {
+      if (round2(mixteCashVal + mixteCheckVal) > round2(total) + 0.01) {
         setMessage({ text: language === 'ar' ? "مجموع الكاش والشيك أكبر من مبلغ الفاتورة" : "La somme Espèces + Chèque dépasse le total de la facture", type: 'error' });
         return;
       }
@@ -236,6 +276,19 @@ export default function POS() {
     setIsCheckingOut(true);
 
     try {
+      const effectiveCheckAmount =
+        paymentMethod === 'check'
+          ? parsedSingleCheck
+          : (paymentMethod === 'mixte' ? mixteCheckVal : null);
+      const effectiveCashAmount =
+        paymentMethod === 'mixte'
+          ? mixteCashVal
+          : (paymentMethod === 'cash' ? total : 0);
+      const effectiveDebtAmount =
+        paymentMethod === 'mixte'
+          ? mixteDebtVal
+          : (paymentMethod === 'debt' ? total : (paymentMethod === 'check' ? singleCheckDebtVal : 0));
+
       const saleResult = await api.createSale({
         total,
         subtotal,
@@ -248,9 +301,9 @@ export default function POS() {
         checkNumber: (paymentMethod === 'check' || (paymentMethod === 'mixte' && mixteCheckVal > 0)) ? checkNumber : null,
         checkOwner: (paymentMethod === 'check' || (paymentMethod === 'mixte' && mixteCheckVal > 0)) ? (checkBank && checkBank !== 'بنك آخر...' ? `${checkBank} | ${checkOwner}` : checkOwner) : null,
         checkDueDate: (paymentMethod === 'check' || (paymentMethod === 'mixte' && mixteCheckVal > 0)) ? checkDueDate : null,
-        checkAmount: paymentMethod === 'check' ? (checkAmount ? parseFloat(checkAmount) : total) : (paymentMethod === 'mixte' ? mixteCheckVal : null),
-        cashAmount: paymentMethod === 'mixte' ? mixteCashVal : (paymentMethod === 'cash' ? total : 0),
-        debtAmount: paymentMethod === 'mixte' ? mixteDebtVal : (paymentMethod === 'debt' ? total : 0)
+        checkAmount: effectiveCheckAmount,
+        cashAmount: effectiveCashAmount,
+        debtAmount: effectiveDebtAmount
       });
 
       if (saleResult.status === 'success') {
@@ -269,9 +322,9 @@ export default function POS() {
           clientAddress: selectedCustomerId ? customers.find(c => c.id === selectedCustomerId)?.address : undefined,
           staffName: user?.email || user?.username || '',
           paymentMethod: paymentMethod.toUpperCase(),
-          cashAmount: paymentMethod === 'mixte' ? mixteCashVal : undefined,
-          checkAmount: paymentMethod === 'mixte' ? mixteCheckVal : (paymentMethod === 'check' && checkAmount ? parseFloat(checkAmount) : undefined),
-          debtAmount: paymentMethod === 'mixte' ? mixteDebtVal : undefined,
+          cashAmount: paymentMethod === 'mixte' ? effectiveCashAmount : undefined,
+          checkAmount: (paymentMethod === 'mixte' || paymentMethod === 'check') ? (effectiveCheckAmount ?? undefined) : undefined,
+          debtAmount: (paymentMethod === 'mixte' || paymentMethod === 'check') ? effectiveDebtAmount : undefined,
           checkNumber: (paymentMethod === 'check' || (paymentMethod === 'mixte' && mixteCheckVal > 0)) ? checkNumber : undefined,
           checkOwner: (paymentMethod === 'check' || (paymentMethod === 'mixte' && mixteCheckVal > 0)) ? (checkBank && checkBank !== 'بنك آخر...' ? `${checkBank} | ${checkOwner}` : checkOwner) : undefined,
         };
@@ -299,7 +352,7 @@ export default function POS() {
       }
     } catch (err: any) {
       console.error(err);
-      setMessage({ text: language === 'ar' ? 'فشلت العملية' : 'Checkout Failed', type: 'error' });
+      setMessage({ text: err?.message || (language === 'ar' ? 'فشلت العملية' : 'Checkout Failed'), type: 'error' });
     } finally {
       setIsCheckingOut(false);
     }
@@ -313,7 +366,7 @@ export default function POS() {
         customerId: selectedCustomerId,
         customerName: customerName,
         cartData: cart,
-        discount: parseFloat(discount) || 0,
+        discount: discountVal,
         paymentMethod: paymentMethod,
         total: total
       });
@@ -323,6 +376,8 @@ export default function POS() {
       setCustomerName('');
       setCustomerSearchQuery('');
       setDiscount('0');
+      setIsFlahActive(false);
+      setOriginalPrices({});
       onRefresh();
     } catch (e) {
       setMessage({ text: language === 'ar' ? 'خطأ' : 'Error', type: 'error' });
@@ -332,7 +387,16 @@ export default function POS() {
   const handleResumeDraft = async (draft: any) => {
     try {
       const cartData = typeof draft.cartData === 'string' ? JSON.parse(draft.cartData) : draft.cartData;
-      setCart(cartData);
+      const safeCart = Array.isArray(cartData) ? cartData : [];
+      // Populate originalPrices from live product catalog so toggling FLAH never compounds prices
+      const restoredOriginals: Record<string, number> = {};
+      safeCart.forEach((item: any) => {
+        const liveProd = products.find(p => p.id === item.productId);
+        restoredOriginals[item.productId] = liveProd ? Number(liveProd.price) : Number(item.price);
+      });
+      setIsFlahActive(false);
+      setOriginalPrices(restoredOriginals);
+      setCart(safeCart);
       setSelectedCustomerId(draft.customerId || '');
       setCustomerName(draft.customerName || '');
       if (draft.customerId) {
@@ -785,9 +849,12 @@ export default function POS() {
                   const newActive = !isFlahActive;
                   setIsFlahActive(newActive);
                   if (newActive) {
-                    setCart(cart.map(item => ({ ...item, price: item.price * 1.1 })));
+                    setCart(cart.map(item => {
+                      const base = originalPrices[item.productId] ?? item.price;
+                      return { ...item, price: Math.round(base * 1.1 * 100) / 100 };
+                    }));
                   } else {
-                    setCart(cart.map(item => ({ ...item, price: originalPrices[item.productId] || item.price })));
+                    setCart(cart.map(item => ({ ...item, price: originalPrices[item.productId] ?? item.price })));
                   }
                 }}
                 className={cn(
@@ -847,16 +914,17 @@ export default function POS() {
                   </button>
                   <input 
                     type="number"
-                    min="1"
+                    min="0.01"
+                    step="any"
                     value={item.qty}
                     onFocus={e => e.target.select()}
                     onChange={e => {
-                      const val = parseInt(e.target.value);
+                      const val = parseFloat(e.target.value);
                       if (!isNaN(val) && val > 0) {
                         updateCartQty(item.productId, val);
                       }
                     }}
-                    className="w-8 text-center text-xs font-black text-text-main bg-transparent outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                    className="w-10 text-center text-xs font-black text-text-main bg-transparent outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                   />
                   <button 
                     onClick={() => updateCartQty(item.productId, item.qty + 1)}
@@ -1228,6 +1296,9 @@ export default function POS() {
                <div className="flex items-center gap-1">
                  <input 
                     type="number" 
+                    min="0"
+                    max={subtotal}
+                    step="0.01"
                     className="w-16 bg-card border border-border-subtle rounded-md px-1.5 py-0.5 text-right text-xs font-black text-danger outline-none focus:border-danger"
                     value={discount || ''} onChange={e => setDiscount(e.target.value)}
                   />
@@ -1273,7 +1344,22 @@ export default function POS() {
               </div>
               <div className="flex gap-1.5">
                  <button 
-                  onClick={() => { setCart([]); setDiscount('0'); setReceivedAmount(''); setSelectedCustomerId(''); setCustomerSearchQuery(''); }}
+                  onClick={() => {
+                    setCart([]);
+                    setDiscount('0');
+                    setReceivedAmount('');
+                    setSelectedCustomerId('');
+                    setCustomerName('');
+                    setCustomerSearchQuery('');
+                    setMixteCash('');
+                    setMixteCheck('');
+                    setCheckAmount('');
+                    setCheckNumber('');
+                    setCheckOwner('');
+                    setCheckBank('');
+                    setIsFlahActive(false);
+                    setOriginalPrices({});
+                  }}
                   className="bg-card border border-border-subtle text-text-secondary font-black text-[9px] uppercase tracking-wider py-2.5 px-3 rounded-lg hover:bg-danger hover:text-white hover:border-danger transition-all w-20 shadow-2xs"
                 >
                   {t.clear || 'Clear'}

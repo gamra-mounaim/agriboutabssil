@@ -34,15 +34,6 @@ const getAuthHeaders = () => {
       const u = JSON.parse(stored);
       if (u.token) {
         headers['Authorization'] = `Bearer ${u.token}`;
-      } else if (u.id) {
-        headers['Authorization'] = `Bearer ${u.id}:${u.sessionVersion || u.session_version}`;
-      }
-      const actorName = u.username || u.displayName || u.name;
-      if (actorName) {
-        headers['X-Actor-Name'] = encodeURIComponent(actorName);
-      }
-      if (u.id) {
-        headers['X-Actor-Id'] = u.id;
       }
     }
   } catch (e) {
@@ -144,14 +135,28 @@ export const api = {
   getSupplierHistory: async (supplierId) => get(`${API_URL}/suppliers/${supplierId}/history`),
 
   // Sales
-  getSales: async (page?: number, limit?: number, search?: string) => {
+  getSales: async (
+    page?: number,
+    limit?: number,
+    search?: string,
+    filters?: { startDate?: string; endDate?: string; paymentMethod?: string }
+  ) => {
     let url = `${API_URL}/sales`;
     if (page) {
-      url += `?page=${page}&limit=${limit || 50}`;
-      if (search) url += `&search=${encodeURIComponent(search)}`;
+      const params = new URLSearchParams();
+      params.set('page', String(page));
+      params.set('limit', String(limit || 50));
+      if (search) params.set('search', search);
+      if (filters?.startDate) params.set('startDate', filters.startDate);
+      if (filters?.endDate) params.set('endDate', filters.endDate);
+      if (filters?.paymentMethod && filters.paymentMethod !== 'all') params.set('paymentMethod', filters.paymentMethod);
+      url += `?${params.toString()}`;
     }
     return get(url);
   },
+  // AI Prediction (server-side proxy)
+  predictSales: async (payload: { currency: string; storeName: string; productsCount?: number; salesCount?: number }) =>
+    post(`${API_URL}/ai/predict`, payload),
   getSaleItems: async (id) => get(`${API_URL}/sales/${id}/items`),
   getChecks: async () => get(`${API_URL}/checks`),
   updateCheckStatus: async (type: string, id: string, status: string) => put(`${API_URL}/checks/${type}/${id}/status`, { status }),
@@ -165,6 +170,13 @@ export const api = {
   getDashboardStats: async () => get(`${API_URL}/dashboard/stats`),
   getDamagesReport: async () => get(`${API_URL}/reports/damages`),
   deleteDamage: async (id: string | number) => del(`${API_URL}/damages/${id}`),
+
+  // Financial Reports Archive (Monthly & Yearly)
+  getFinancialReportsArchive: async () => get(`${API_URL}/reports/archive`),
+  generateArchiveReport: async (periodType: 'monthly' | 'yearly', year: number, month?: number) =>
+    post(`${API_URL}/reports/archive/generate`, { periodType, year, month }),
+  updateArchiveReportNotes: async (id: string, notes: string) =>
+    put(`${API_URL}/reports/archive/${encodeURIComponent(id)}/notes`, { notes }),
 
   // Stats
   getStats: async () => get(`${API_URL}/stats`),

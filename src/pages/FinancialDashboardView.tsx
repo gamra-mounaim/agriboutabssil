@@ -1,4 +1,5 @@
 import { Logo } from '../components/Logo';
+import FinancialArchiveView from '../components/FinancialArchiveView';
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import * as LucideIcons from 'lucide-react';
@@ -60,29 +61,32 @@ export default function FinancialDashboardView({ permissions, currency, onNaviga
     return () => { isMounted = false; };
   }, []);
 
-  const totalDamagesLoss = (damagesData?.totalLoss !== undefined && damagesData?.totalLoss > 0)
+  const totalDamagesLoss = damagesData !== null
     ? damagesData.totalLoss 
     : (Number(stats?.totalDamagesLoss) || 0);
 
-  const damagesCount = (damagesData?.count !== undefined && damagesData?.count > 0)
+  const damagesCount = damagesData !== null
     ? damagesData.count 
     : (Number(stats?.damagesCount) || 0);
 
-  const damagesTotalQty = (damagesData?.totalQty !== undefined && damagesData?.totalQty > 0)
+  const damagesTotalQty = damagesData !== null
     ? damagesData.totalQty 
     : (Number(stats?.damagesTotalQty) || 0);
 
-  // Pending Checks Calculation
+  // Pending Checks Calculation (supports PENDING & EN_ATTENTE consistently)
   const customerChecks = useMemo(() => {
     return (checks || []).filter((c: any) => c.partyRole === 'customer');
   }, [checks]);
 
   const pendingChecks = useMemo(() => {
-    return customerChecks.filter((c: any) => c.checkStatus === 'PENDING' || c.status === 'PENDING');
+    return customerChecks.filter((c: any) => {
+      const st = String(c.checkStatus || c.status || 'PENDING').toUpperCase();
+      return st === 'PENDING' || st === 'EN_ATTENTE';
+    });
   }, [customerChecks]);
 
   const pendingChecksTotal = useMemo(() => {
-    return pendingChecks.reduce((sum: number, c: any) => sum + (Number(c.total || c.amount) || 0), 0);
+    return pendingChecks.reduce((sum: number, c: any) => sum + (Number(c.checkAmount ?? c.total ?? c.amount) || 0), 0);
   }, [pendingChecks]);
 
   const debtorCustomersCount = useMemo(() => {
@@ -116,7 +120,8 @@ export default function FinancialDashboardView({ permissions, currency, onNaviga
 
   const handleExportDamages = async () => {
     try {
-      const damages = await api.getDamagesReport();
+      const raw = await api.getDamagesReport();
+      const damages = Array.isArray(raw) ? raw : (raw?.damages || raw?.data || []);
       generateDamagesReportPDF(damages, totalDamagesLoss, language, settings);
     } catch (e) {
       console.error(e);
@@ -125,6 +130,7 @@ export default function FinancialDashboardView({ permissions, currency, onNaviga
   };
 
   const [trendPeriod, setTrendPeriod] = useState<'7d' | '30d' | 'all'>('7d');
+  const [dashboardSection, setDashboardSection] = useState<'overview' | 'archive'>('overview');
   const totalRealizedProfit = stats?.totalRealizedProfit ?? yearlyProfit;
   const dailyCashFlow = stats?.dailyCashFlow || {
     salesToday: 0,
@@ -173,13 +179,13 @@ export default function FinancialDashboardView({ permissions, currency, onNaviga
     return diffDays <= 3;
   }).sort((a, b) => new Date((a.dueDate || a.due_date)!).getTime() - new Date((b.dueDate || b.due_date)!).getTime());
 
-  // Upcoming Checks (due within 3 days or overdue)
+  // Upcoming Checks (due within 3 days or overdue, supporting PENDING & EN_ATTENTE)
   const upcomingChecks = useMemo(() => {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
     return (checks || []).filter((ch: any) => {
-      const status = ch.checkStatus || ch.status;
-      if (status !== 'PENDING') return false;
+      const status = String(ch.checkStatus || ch.status || 'PENDING').toUpperCase();
+      if (status !== 'PENDING' && status !== 'EN_ATTENTE') return false;
       const rawDue = ch.checkDueDate || ch.dueDate || ch.due_date;
       if (!rawDue) return false;
       const dueDate = new Date(rawDue);
@@ -190,19 +196,19 @@ export default function FinancialDashboardView({ permissions, currency, onNaviga
     }).sort((a: any, b: any) => new Date(a.checkDueDate || a.dueDate || a.due_date).getTime() - new Date(b.checkDueDate || b.dueDate || b.due_date).getTime());
   }, [checks]);
 
-  // Trend Data (7 Days vs 30 Days)
-  const trendData = trendPeriod === '30d' ? (stats?.last30Days || stats?.last7Days || []) : (stats?.last7Days || []);
+  // Trend Data (7 Days vs 30 Days — 'all' shows 30d trend instead of silently reverting to 7d)
+  const trendData = (trendPeriod === '30d' || trendPeriod === 'all') ? (stats?.last30Days || stats?.last7Days || []) : (stats?.last7Days || []);
   const totalTrend7 = trendData.reduce((acc: number, d: any) => acc + (Number(d.amount) || 0), 0);
   const totalTrendProfit = trendData.reduce((acc: number, d: any) => acc + (Number(d.profit) || 0), 0);
   const avgTrend = trendData.length > 0 ? Math.round(totalTrend7 / trendData.length) : 0;
-  const prevPeriodTotal = trendPeriod === '30d' ? (stats?.prev30DaysTotal || 0) : (stats?.prev7DaysTotal || 0);
+  const prevPeriodTotal = (trendPeriod === '30d' || trendPeriod === 'all') ? (stats?.prev30DaysTotal || 0) : (stats?.prev7DaysTotal || 0);
   const pctChange = prevPeriodTotal > 0 ? ((totalTrend7 - prevPeriodTotal) / prevPeriodTotal) * 100 : null;
 
   const categoryValueData = useMemo(() => {
     return (categories || []).map(cat => {
       const value = products
-        .filter(p => p.categoryId === cat.id)
-        .reduce((acc, p) => acc + ((p.costPrice || 0) * p.qty), 0);
+        .filter(p => !p.isArchived && p.categoryId === cat.id && Number(p.qty) > 0)
+        .reduce((acc, p) => acc + (Number(p.costPrice || 0) * Number(p.qty || 0)), 0);
       return { name: cat.name, value };
     }).filter(c => c.value > 0).sort((a, b) => b.value - a.value).slice(0, 5);
   }, [categories, products]);
@@ -642,89 +648,128 @@ export default function FinancialDashboardView({ permissions, currency, onNaviga
 
         {/* Action Controls */}
         <div className="flex items-center gap-2.5 flex-wrap w-full lg:w-auto justify-between lg:justify-end">
-          
-          {/* Quick Refresh */}
-          <button
-            onClick={handleRefresh}
-            disabled={isRefreshing}
-            className="p-2.5 rounded-2xl bg-bg-base border border-border-subtle text-text-secondary hover:text-text-main hover:border-accent transition-all shadow-xs active:scale-95"
-            title={language === 'ar' ? 'تحديث البيانات' : 'Actualiser'}
-          >
-            <RefreshCw className={cn("w-4 h-4", isRefreshing && "animate-spin text-accent")} />
-          </button>
 
-          {/* Damages Report Quick PDF */}
-          {permissions.financialsInventory && (
-            <button
-              onClick={handleExportDamages}
-              className="px-4 py-2.5 rounded-2xl bg-bg-base border border-border-subtle text-text-secondary hover:text-text-main hover:border-accent transition-all text-xs font-black uppercase tracking-wider flex items-center gap-2 shadow-xs active:scale-95"
-            >
-              <FileText className="w-4 h-4 text-rose-500" />
-              <span>{language === 'ar' ? 'تقرير التلف' : 'Rapport Avaries'}</span>
-            </button>
+          {/* Dashboard Section Switcher: Direct Overview vs Monthly/Yearly Archive */}
+          {(permissions.financials || permissions.financialsSales || permissions.financialsProfits) && (
+            <div className="flex items-center bg-bg-base border border-border-subtle p-1 rounded-2xl shadow-xs">
+              <button
+                onClick={() => setDashboardSection('overview')}
+                className={cn(
+                  "px-3.5 py-1.5 rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 transition-all",
+                  dashboardSection === 'overview'
+                    ? "bg-emerald-600 text-white shadow-sm"
+                    : "text-text-secondary hover:text-text-main"
+                )}
+              >
+                <BarChart3 className="w-3.5 h-3.5" />
+                <span>{language === 'ar' ? 'مباشر' : 'Temps Réel'}</span>
+              </button>
+              <button
+                onClick={() => setDashboardSection('archive')}
+                className={cn(
+                  "px-3.5 py-1.5 rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 transition-all",
+                  dashboardSection === 'archive'
+                    ? "bg-slate-900 dark:bg-emerald-500 text-white dark:text-slate-950 shadow-sm"
+                    : "text-text-secondary hover:text-text-main"
+                )}
+              >
+                <Archive className="w-3.5 h-3.5" />
+                <span>{language === 'ar' ? 'أرشيف التقارير (شهري / سنوي)' : 'Archives (Mois & Années)'}</span>
+              </button>
+            </div>
           )}
 
-          {/* Period Filter Toggle (7d / 30d / Global) */}
-          <div className="flex items-center bg-bg-base border border-border-subtle p-1 rounded-2xl shadow-xs">
-            <button
-              onClick={() => setTrendPeriod('7d')}
-              className={cn(
-                "px-3 py-1.5 rounded-xl text-[11px] font-black uppercase tracking-wider transition-all",
-                trendPeriod === '7d' ? "bg-accent text-white shadow-sm" : "text-text-secondary hover:text-text-main"
-              )}
-            >
-              {language === 'ar' ? '7 أيام' : '7 Jours'}
-            </button>
-            <button
-              onClick={() => setTrendPeriod('30d')}
-              className={cn(
-                "px-3 py-1.5 rounded-xl text-[11px] font-black uppercase tracking-wider transition-all",
-                trendPeriod === '30d' ? "bg-accent text-white shadow-sm" : "text-text-secondary hover:text-text-main"
-              )}
-            >
-              {language === 'ar' ? '30 يوم' : '30 Jours'}
-            </button>
-            <button
-              onClick={() => setTrendPeriod('all')}
-              className={cn(
-                "px-3 py-1.5 rounded-xl text-[11px] font-black uppercase tracking-wider transition-all",
-                trendPeriod === 'all' ? "bg-accent text-white shadow-sm" : "text-text-secondary hover:text-text-main"
-              )}
-            >
-              {language === 'ar' ? 'الكل' : 'Global'}
-            </button>
-          </div>
+          {dashboardSection === 'overview' && (
+            <>
+              {/* Quick Refresh */}
+              <button
+                onClick={handleRefresh}
+                disabled={isRefreshing}
+                className="p-2.5 rounded-2xl bg-bg-base border border-border-subtle text-text-secondary hover:text-text-main hover:border-accent transition-all shadow-xs active:scale-95"
+                title={language === 'ar' ? 'تحديث البيانات' : 'Actualiser'}
+              >
+                <RefreshCw className={cn("w-4 h-4", isRefreshing && "animate-spin text-accent")} />
+              </button>
 
-          {/* Global Statement / Financial Print */}
-          <button
-            onClick={() => generateFinancialDashboardPDF({
-              totalRevenue,
-              totalRealizedProfit,
-              expectedProfit: netProfit,
-              inventoryValue: inventoryAssetValue,
-              customerDebt: totalCustomerDebt,
-              supplierDebt: totalSupplierDebt,
-              pendingChecksTotal,
-              pendingChecksCount: pendingChecks.length,
-              damagesLoss: totalDamagesLoss,
-              dailyProfit,
-              weeklyProfit,
-              monthlyProfit,
-              yearlyProfit,
-              dailyCashFlow,
-              topProducts: topProductsList,
-              topDebtors: topDebtorsList,
-              language,
-              settings
-            })}
-            className="px-4 py-2.5 rounded-2xl bg-accent text-white hover:bg-accent/90 transition-all text-xs font-black uppercase tracking-wider flex items-center gap-2 shadow-md shadow-accent/20 active:scale-95"
-          >
-            <Printer className="w-4 h-4 stroke-[2.5]" />
-            <span>{language === 'ar' ? 'طباعة التقرير' : 'Imprimer Synthèse'}</span>
-          </button>
+              {/* Damages Report Quick PDF */}
+              {permissions.financialsInventory && (
+                <button
+                  onClick={handleExportDamages}
+                  className="px-4 py-2.5 rounded-2xl bg-bg-base border border-border-subtle text-text-secondary hover:text-text-main hover:border-accent transition-all text-xs font-black uppercase tracking-wider flex items-center gap-2 shadow-xs active:scale-95"
+                >
+                  <FileText className="w-4 h-4 text-rose-500" />
+                  <span>{language === 'ar' ? 'تقرير التلف' : 'Rapport Avaries'}</span>
+                </button>
+              )}
+
+              {/* Period Filter Toggle (7d / 30d / Global) */}
+              <div className="flex items-center bg-bg-base border border-border-subtle p-1 rounded-2xl shadow-xs">
+                <button
+                  onClick={() => setTrendPeriod('7d')}
+                  className={cn(
+                    "px-3 py-1.5 rounded-xl text-[11px] font-black uppercase tracking-wider transition-all",
+                    trendPeriod === '7d' ? "bg-accent text-white shadow-sm" : "text-text-secondary hover:text-text-main"
+                  )}
+                >
+                  {language === 'ar' ? '7 أيام' : '7 Jours'}
+                </button>
+                <button
+                  onClick={() => setTrendPeriod('30d')}
+                  className={cn(
+                    "px-3 py-1.5 rounded-xl text-[11px] font-black uppercase tracking-wider transition-all",
+                    trendPeriod === '30d' ? "bg-accent text-white shadow-sm" : "text-text-secondary hover:text-text-main"
+                  )}
+                >
+                  {language === 'ar' ? '30 يوم' : '30 Jours'}
+                </button>
+                <button
+                  onClick={() => setTrendPeriod('all')}
+                  className={cn(
+                    "px-3 py-1.5 rounded-xl text-[11px] font-black uppercase tracking-wider transition-all",
+                    trendPeriod === 'all' ? "bg-accent text-white shadow-sm" : "text-text-secondary hover:text-text-main"
+                  )}
+                >
+                  {language === 'ar' ? 'الكل' : 'Global'}
+                </button>
+              </div>
+
+              {/* Global Statement / Financial Print */}
+              <button
+                onClick={() => generateFinancialDashboardPDF({
+                  shopName: settings?.shopName || settings?.shop_name,
+                  totalRevenue,
+                  transactionsCount: stats?.transactions ?? sales.length,
+                  totalRealizedProfit,
+                  expectedProfit: netProfit,
+                  inventoryValue: inventoryAssetValue,
+                  totalCustomerDebt,
+                  totalSupplierDebt,
+                  pendingChecksTotal,
+                  totalDamagesLoss,
+                  dailyProfit,
+                  weeklyProfit,
+                  monthlyProfit,
+                  yearlyProfit,
+                  netCashToday: dailyCashFlow.netCashToday,
+                  topProducts: topProductsList,
+                  topDebtors: topDebtorsList,
+                  language
+                })}
+                className="px-4 py-2.5 rounded-2xl bg-accent text-white hover:bg-accent/90 transition-all text-xs font-black uppercase tracking-wider flex items-center gap-2 shadow-md shadow-accent/20 active:scale-95"
+              >
+                <Printer className="w-4 h-4 stroke-[2.5]" />
+                <span>{language === 'ar' ? 'طباعة التقرير' : 'Imprimer Synthèse'}</span>
+              </button>
+            </>
+          )}
 
         </div>
       </div>
+
+      {dashboardSection === 'archive' ? (
+        <FinancialArchiveView permissions={permissions} currency={currency} />
+      ) : (
+        <>
             {permissions.financialsDebts && upcomingDebts.length > 0 && (
         <motion.div 
           initial={{ opacity: 0, y: -10 }}
@@ -742,7 +787,11 @@ export default function FinancialDashboardView({ permissions, currency, onNaviga
             <div className="flex flex-wrap gap-2 mt-1">
               {upcomingDebts.map(c => {
                 const cDueDate = c.dueDate || c.due_date;
-                const isOverdue = new Date(cDueDate!) < new Date();
+                const dObj = new Date(cDueDate!);
+                const tObj = new Date();
+                dObj.setHours(0, 0, 0, 0);
+                tObj.setHours(0, 0, 0, 0);
+                const isOverdue = dObj < tObj;
                 return (
                   <div key={c.id} className={cn(
                     "px-3 py-1 rounded-lg text-xs font-bold border flex items-center gap-2",
@@ -775,7 +824,11 @@ export default function FinancialDashboardView({ permissions, currency, onNaviga
             <div className="flex flex-wrap gap-2 mt-1">
               {upcomingSupplierDebts.map(s => {
                 const sDueDate = s.dueDate || s.due_date;
-                const isOverdue = new Date(sDueDate!) < new Date();
+                const dObj = new Date(sDueDate!);
+                const tObj = new Date();
+                dObj.setHours(0, 0, 0, 0);
+                tObj.setHours(0, 0, 0, 0);
+                const isOverdue = dObj < tObj;
                 return (
                   <div key={s.id} className={cn(
                     "px-3 py-1 rounded-lg text-xs font-bold border flex items-center gap-2",
@@ -1302,9 +1355,8 @@ export default function FinancialDashboardView({ permissions, currency, onNaviga
                         <span className="w-8 h-8 rounded-full bg-red-50 dark:bg-red-950/40 flex items-center justify-center text-xs font-bold text-danger">{lowStock.length}</span>
                         <button 
                           onClick={() => {
-                            const criticalItems = products.filter(p => p.qty <= (p.minStock ?? 5));
                             generateStockReportPDF({
-                              items: criticalItems,
+                              items: lowStock,
                               generatedAt: new Date().toLocaleString(language === 'ar' ? 'ar-EG' : language === 'fr' ? 'fr-FR' : 'en-US'),
                               language: language
                             });
@@ -1472,6 +1524,8 @@ export default function FinancialDashboardView({ permissions, currency, onNaviga
 
         
       </div>
+        </>
+      )}
     </div>
   );
 }

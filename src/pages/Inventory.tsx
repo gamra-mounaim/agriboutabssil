@@ -201,12 +201,22 @@ export default function Inventory({ permissions, initialTarget, onClearTarget }:
 
   const showLowStockAlert = lowStockProductsAlert.length > 0 && !hasDismissedLowStock;
 
-  // Stock KPI Stats
+  // Stock KPI Stats (clamp negative quantities to 0 so anomalies never reduce total valuation; value active FIFO lots accurately)
   const stockStats = useMemo(() => {
     const totalRefs = activeProducts.length;
-    const totalUnits = activeProducts.reduce((acc, p) => acc + (Number(p.qty) || 0), 0);
-    const totalRetailValue = activeProducts.reduce((acc, p) => acc + ((Number(p.qty) || 0) * (Number(p.price) || 0)), 0);
-    const totalCostValue = activeProducts.reduce((acc, p) => acc + ((Number(p.qty) || 0) * (Number(p.costPrice) || 0)), 0);
+    const totalUnits = activeProducts.reduce((acc, p) => acc + Math.max(0, Number(p.qty) || 0), 0);
+    const totalRetailValue = activeProducts.reduce((acc, p) => acc + (Math.max(0, Number(p.qty) || 0) * (Number(p.price) || 0)), 0);
+    const totalCostValue = activeProducts.reduce((acc, p) => {
+      const qty = Math.max(0, Number(p.qty) || 0);
+      if (qty <= 0) return acc;
+      if (Array.isArray(p.lots) && p.lots.length > 0) {
+        const lotQty = p.lots.reduce((s, l) => s + Math.max(0, Number(l.qty) || 0), 0);
+        const lotVal = p.lots.reduce((s, l) => s + Math.max(0, Number(l.qty) || 0) * (Number(l.costPrice) || 0), 0);
+        const remainder = Math.max(0, qty - lotQty);
+        return acc + lotVal + remainder * (Number(p.costPrice) || 0);
+      }
+      return acc + qty * (Number(p.costPrice) || 0);
+    }, 0);
     return {
       totalRefs,
       totalUnits,
@@ -218,25 +228,35 @@ export default function Inventory({ permissions, initialTarget, onClearTarget }:
     };
   }, [activeProducts, zeroStockProducts, criticalStockProducts, archivedProducts]);
 
+  // Neutralize Excel/Calc CSV formula injection (=, +, -, @, tab, CR) and quote properly
+  const csvSafeCell = (val: unknown) => {
+    const str = String(val ?? '');
+    const neutralized = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+    return `"${neutralized.replace(/"/g, '""')}"`;
+  };
+
   const exportLowStockCSV = () => {
     const headers = language === 'ar'
       ? ['المنتج', 'الباركود', 'الفئة', 'الكمية الحالية', 'الحد الأدنى', 'المورد']
       : ['Nom', 'Code-barres', 'Catégorie', 'Qté Actuelle', 'Seuil Min', 'Fournisseur'];
     const rows = lowStockProductsAlert.map(p => [
-      `"${p.name.replace(/"/g, '""')}"`,
-      p.barcode ? `"${p.barcode}"` : '',
-      `"${categories.find(c => c.id === p.categoryId)?.name || ''}"`,
+      csvSafeCell(p.name),
+      p.barcode ? csvSafeCell(p.barcode) : '',
+      csvSafeCell(categories.find(c => c.id === p.categoryId)?.name || ''),
       p.qty,
       p.minStock || 5,
-      p.supplier ? `"${p.supplier}"` : ''
+      p.supplier ? csvSafeCell(p.supplier) : ''
     ]);
-    const csvContent = "data:text/csv;charset=utf-8,\uFEFF" + [headers.join(';'), ...rows.map(e => e.join(';'))].join("\n");
+    const csvText = "\uFEFF" + [headers.join(';'), ...rows.map(e => e.join(';'))].join("\n");
+    const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
-    link.href = encodeURI(csvContent);
+    link.href = url;
     link.download = `ruptures_stock_${new Date().toISOString().split('T')[0]}.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   // --- External Target Focus (from Notifications) ---
@@ -608,24 +628,24 @@ export default function Inventory({ permissions, initialTarget, onClearTarget }:
   const handleStockAdjust = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!adjProduct || !adjQty) return;
+    const parsedQty = parseFloat(String(adjQty).replace(',', '.'));
+    if (isNaN(parsedQty) || parsedQty <= 0) {
+      setMessage({ text: language === 'ar' ? "يرجى إدخال كمية موجبة." : "Veuillez saisir une quantité positive.", type: 'error' });
+      return;
+    }
+    const parsedAdjCost = adjCostPrice ? parseFloat(String(adjCostPrice).replace(',', '.')) : undefined;
+    if (parsedAdjCost !== undefined && (isNaN(parsedAdjCost) || parsedAdjCost < 0)) {
+      setMessage({ text: language === 'ar' ? "تكلفة الشراء لا يمكن أن تكون سالبة." : "Le coût d'achat ne peut pas être négatif.", type: 'error' });
+      return;
+    }
     try {
-      const stored = localStorage.getItem('pos_user');
-      const actor = stored ? JSON.parse(stored).username : 'system';
-
-      // Determine final supplier ID based on selection
-      // If IN -> use adjSupplierId if provided
-      // If OUT -> only use adjSupplierId if reason is 'return'
       const finalSupplierId = adjType === 'in' ? adjSupplierId : (adjType === 'out' && adjOutReason === 'return' ? adjSupplierId : null);
-
       const finalReason = adjType === 'out' && adjOutReason === 'damage' ? `[DAMAGE] ${adjReason}` : adjReason;
-
-      const parsedAdjCost = adjCostPrice ? parseFloat(String(adjCostPrice).replace(',', '.')) : undefined;
 
       await api.adjustStock(adjProduct.id, {
         type: adjType,
-        quantity: parseFloat(String(adjQty).replace(',', '.')),
+        quantity: parsedQty,
         reason: finalReason,
-        actor: actor,
         supplierId: finalSupplierId || null,
         costPrice: parsedAdjCost
       });
@@ -638,8 +658,8 @@ export default function Inventory({ permissions, initialTarget, onClearTarget }:
       setAdjQty(''); setAdjReason(''); setAdjSupplierId('');
       setMessage({ text: language === 'ar' ? "تم تعديل المخزون." : language === 'fr' ? "Stock ajusté avec succès." : "Stock adjusted successfully.", type: 'success' });
       onRefresh();
-    } catch (err) {
-      setMessage({ text: "Adjustment failed.", type: 'error' });
+    } catch (err: any) {
+      setMessage({ text: err?.message || "Adjustment failed.", type: 'error' });
     }
   };
 
@@ -676,23 +696,25 @@ export default function Inventory({ permissions, initialTarget, onClearTarget }:
       : ['Name', 'Barcode', 'Category', 'Price', 'Cost Price', 'Qty', 'Min Stock', 'Supplier'];
     
     const rows = processedProducts.map(p => [
-      `"${p.name.replace(/"/g, '""')}"`, 
-      p.barcode ? `"${p.barcode}"` : '', 
-      `"${categories.find(c => c.id === p.categoryId)?.name || ''}"`, 
+      csvSafeCell(p.name), 
+      p.barcode ? csvSafeCell(p.barcode) : '', 
+      csvSafeCell(categories.find(c => c.id === p.categoryId)?.name || ''), 
       p.price, 
       p.costPrice || 0, 
       p.qty, 
       p.minStock || 5, 
-      p.supplier ? `"${p.supplier}"` : ''
+      p.supplier ? csvSafeCell(p.supplier) : ''
     ]);
-    const csvContent = "data:text/csv;charset=utf-8,\uFEFF" + [headers.join(';'), ...rows.map(e => e.join(';'))].join("\n");
-    const encodedUri = encodeURI(csvContent);
+    const csvText = "\uFEFF" + [headers.join(';'), ...rows.map(e => e.join(';'))].join("\n");
+    const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
-    link.setAttribute("href", encodedUri);
-    link.setAttribute("download", `inventory_${new Date().toISOString().split('T')[0]}.csv`);
+    link.href = url;
+    link.download = `inventory_${new Date().toISOString().split('T')[0]}.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   const handleImportCSV = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -702,25 +724,30 @@ export default function Inventory({ permissions, initialTarget, onClearTarget }:
     const reader = new FileReader();
     reader.onload = async (event) => {
       try {
-        const text = event.target?.result as string;
-        const lines = text.split('\n');
+        const text = (event.target?.result as string).replace(/^\uFEFF/, '');
+        const lines = text.split(/\r?\n/);
         if (lines.length < 2) throw new Error("File empty or missing headers");
 
         const separator = lines[0].includes(';') ? ';' : ',';
         const headers = lines[0].split(separator).map(h => h.trim().toLowerCase());
         const nameIdx = headers.findIndex(h => h.includes('name') || h.includes('اسم') || h.includes('nom'));
         const barcodeIdx = headers.findIndex(h => h.includes('barcode') || h.includes('باركود') || h.includes('code-barres'));
-        const priceIdx = headers.findIndex(h => h.includes('price') || h.includes('ثمن') || h.includes('prix'));
-        const costIdx = headers.findIndex(h => h.includes('cost') || h.includes('تكلفة') || h.includes('achat'));
+        const priceIdx = headers.findIndex(h => h.includes('price') || h.includes('ثمن') || h.includes('سعر البيع') || h.includes('بيع') || (h.includes('prix') && !h.includes('achat')));
+        const costIdx = headers.findIndex(h => h.includes('cost') || h.includes('تكلفة') || h.includes('سعر الشراء') || h.includes('شراء') || h.includes('achat'));
         const qtyIdx = headers.findIndex(h => h.includes('qty') || h.includes('كمية') || h.includes('quantité'));
         const minStockIdx = headers.findIndex(h => h.includes('min') || h.includes('تنبيه'));
         const supplierIdx = headers.findIndex(h => h.includes('supplier') || h.includes('مورد') || h.includes('fournisseur'));
+
+        const parseCsvNum = (raw: string | undefined, fallback = 0) => {
+          if (!raw) return fallback;
+          const n = parseFloat(raw.replace(/^"|"$/g, '').replace(',', '.').trim());
+          return isNaN(n) || n < 0 ? fallback : n;
+        };
         
         let importedCount = 0;
         for (let i = 1; i < lines.length; i++) {
           if (!lines[i].trim()) continue;
           
-          // Basic CSV parsing handling quotes
           const cols: string[] = [];
           let current = '';
           let inQuotes = false;
@@ -731,17 +758,17 @@ export default function Inventory({ permissions, initialTarget, onClearTarget }:
           }
           cols.push(current);
           
-          const name = nameIdx >= 0 ? cols[nameIdx]?.replace(/^"|"$/g, '').trim() : '';
+          const name = nameIdx >= 0 ? cols[nameIdx]?.replace(/^"|"$/g, '').replace(/^'/, '').trim() : '';
           if (!name) continue;
           
           await api.addProduct({
             name,
-            barcode: barcodeIdx >= 0 ? cols[barcodeIdx]?.replace(/^"|"$/g, '').trim() : null,
-            price: priceIdx >= 0 ? parseFloat(cols[priceIdx]) || 0 : 0,
-            costPrice: costIdx >= 0 ? parseFloat(cols[costIdx]) || 0 : 0,
-            qty: qtyIdx >= 0 ? parseFloat(cols[qtyIdx]) || 0 : 0,
-            minStock: minStockIdx >= 0 ? parseFloat(cols[minStockIdx]) || 5 : 5,
-            supplier: supplierIdx >= 0 ? cols[supplierIdx]?.replace(/^"|"$/g, '').trim() : null,
+            barcode: barcodeIdx >= 0 ? cols[barcodeIdx]?.replace(/^"|"$/g, '').replace(/^'/, '').trim() : null,
+            price: priceIdx >= 0 ? parseCsvNum(cols[priceIdx], 0) : 0,
+            costPrice: costIdx >= 0 ? parseCsvNum(cols[costIdx], 0) : 0,
+            qty: qtyIdx >= 0 ? parseCsvNum(cols[qtyIdx], 0) : 0,
+            minStock: minStockIdx >= 0 ? parseCsvNum(cols[minStockIdx], 5) : 5,
+            supplier: supplierIdx >= 0 ? cols[supplierIdx]?.replace(/^"|"$/g, '').replace(/^'/, '').trim() : null,
             categoryId: null
           });
           importedCount++;
@@ -880,9 +907,16 @@ export default function Inventory({ permissions, initialTarget, onClearTarget }:
               </span>
               <span className="text-[10px] font-black text-text-secondary">{t.currency}</span>
             </div>
-            <div className="mt-1 text-[10px] text-emerald-600 dark:text-emerald-400 font-bold">
-              Marge potentielle: +{stockStats.totalCostValue > 0 ? (((stockStats.totalRetailValue - stockStats.totalCostValue) / stockStats.totalCostValue) * 100).toFixed(1) : 0}%
-            </div>
+            {(() => {
+              const marginPct = stockStats.totalRetailValue > 0
+                ? ((stockStats.totalRetailValue - stockStats.totalCostValue) / stockStats.totalRetailValue) * 100
+                : 0;
+              return (
+                <div className={cn("mt-1 text-[10px] font-bold", marginPct >= 0 ? "text-emerald-600 dark:text-emerald-400" : "text-red-600 dark:text-red-400")}>
+                  Marge commerciale: {marginPct >= 0 ? '+' : ''}{marginPct.toFixed(1)}%
+                </div>
+              );
+            })()}
           </div>
         ) : (
           <div className="bg-card p-4 sm:p-5 rounded-2xl border border-border-subtle shadow-xs relative overflow-hidden">
@@ -1366,11 +1400,14 @@ export default function Inventory({ permissions, initialTarget, onClearTarget }:
                           <div className="font-bold text-text-main font-mono text-sm">
                             {formatNumber(p.price)} <span className="text-[10px] text-text-secondary">{t.currency}</span>
                           </div>
-                          {permissions.viewCostPrice && p.costPrice && Number(p.costPrice) > 0 && (
-                            <div className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">
-                              +{(((Number(p.price) - Number(p.costPrice)) / Number(p.costPrice)) * 100).toFixed(0)}% marge
-                            </div>
-                          )}
+                          {permissions.viewCostPrice && p.costPrice && Number(p.costPrice) > 0 && Number(p.price) > 0 && (() => {
+                            const margin = ((Number(p.price) - Number(p.costPrice)) / Number(p.price)) * 100;
+                            return (
+                              <div className={cn("text-[10px] font-bold mt-0.5", margin >= 0 ? "text-emerald-600 dark:text-emerald-400" : "text-red-600 dark:text-red-400")}>
+                                {margin >= 0 ? '+' : ''}{margin.toFixed(1)}% marge
+                              </div>
+                            );
+                          })()}
                         </td>
                         <td className="p-4">
                           <div className="flex items-center gap-2">
@@ -1404,6 +1441,8 @@ export default function Inventory({ permissions, initialTarget, onClearTarget }:
                             {permissions.editStock && (
                               <button 
                                 onClick={() => {
+                                  setAdjType('in');
+                                  setAdjOutReason('damage');
                                   setAdjProduct(p); setAdjCostPrice(p.costPrice?.toString() || '0'); setAdjSupplierId(p.supplierId || '');
                                   setShowAdjModal(true);
                                 }}
@@ -1417,11 +1456,11 @@ export default function Inventory({ permissions, initialTarget, onClearTarget }:
                             {p.qty <= (p.minStock ?? 5) && (
                               <span className={cn(
                                 "text-[9px] font-black px-2 py-0.5 rounded-full uppercase tracking-wider border", 
-                                p.qty === 0 
+                                p.qty <= 0 
                                   ? "bg-red-50 text-red-600 border-red-200 dark:bg-red-950/40 dark:border-red-800" 
                                   : "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:border-amber-800"
                               )}>
-                                {p.qty === 0 ? (language === 'ar' ? 'نفذت' : 'Rupture') : (language === 'ar' ? 'منخفض' : `Faible (≤${p.minStock ?? 5})`)}
+                                {p.qty <= 0 ? (language === 'ar' ? 'نفذت' : 'Rupture') : (language === 'ar' ? 'منخفض' : `Faible (≤${p.minStock ?? 5})`)}
                               </span>
                             )}
                           </div>
@@ -1761,7 +1800,7 @@ export default function Inventory({ permissions, initialTarget, onClearTarget }:
                                   : "bg-red-600 text-white"
                               )}>
                                 {parseFloat(price) >= parseFloat(costPrice) ? '+' : ''}
-                                {(((parseFloat(price) - parseFloat(costPrice)) / parseFloat(costPrice)) * 100).toFixed(1)}% Marge
+                                {parseFloat(price) > 0 ? (((parseFloat(price) - parseFloat(costPrice)) / parseFloat(price)) * 100).toFixed(1) : '0.0'}% Marge
                               </span>
                             </div>
                           </>
@@ -2313,7 +2352,7 @@ export default function Inventory({ permissions, initialTarget, onClearTarget }:
                   filteredAlertProducts.map(p => {
                     const category = categories.find(c => c.id === p.categoryId);
                     const min = p.minStock ?? 5;
-                    const percent = Math.min(100, Math.max(0, (p.qty / min) * 100));
+                    const percent = min > 0 ? Math.min(100, Math.max(0, (p.qty / min) * 100)) : 0;
                     const isZero = p.qty <= 0;
 
                     return (
@@ -2388,6 +2427,8 @@ export default function Inventory({ permissions, initialTarget, onClearTarget }:
                             <button
                               type="button"
                               onClick={() => {
+                                setAdjType('in');
+                                setAdjOutReason('damage');
                                 setAdjProduct(p);
                                 setAdjCostPrice(p.costPrice?.toString() || '0');
                                 setAdjSupplierId(p.supplierId || '');

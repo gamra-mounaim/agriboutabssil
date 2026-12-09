@@ -1,5 +1,10 @@
-import { Pool, PoolClient } from 'pg';
+import { Pool, PoolClient, types } from 'pg';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import 'dotenv/config';
+
+// Parse PostgreSQL NUMERIC/DECIMAL (OID 1700) as JavaScript numbers so exact DB precision
+// works seamlessly without string concatenation bugs.
+types.setTypeParser(1700, (val: string | null) => (val === null ? null : parseFloat(val)));
 
 if (!process.env.DATABASE_URL) {
   console.warn("WARNING: DATABASE_URL is not set. Defaulting to local PostgreSQL defaults.");
@@ -7,12 +12,20 @@ if (!process.env.DATABASE_URL) {
   console.log("DATABASE_URL found. Length:", process.env.DATABASE_URL.length);
 }
 
+const isLocalDb =
+  !process.env.DATABASE_URL ||
+  /localhost|127\.0\.0\.1/i.test(process.env.DATABASE_URL);
+
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: {
-    rejectUnauthorized: false
-  }
+  ssl: isLocalDb
+    ? false
+    : {
+        rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== 'false',
+      },
 });
+
+const txStorage = new AsyncLocalStorage<PoolClient>();
 
 function convertQuery(sql: string) {
   if (!sql.includes('?')) return sql;
@@ -29,8 +42,28 @@ function convertQuery(sql: string) {
   });
 }
 
+const getExecutor = () => txStorage.getStore() || pool;
+
 const db = {
   prepare: (sql: string) => {
+    const pgSql = convertQuery(sql);
+    return {
+      all: async (...params: any[]) => {
+        const { rows } = await getExecutor().query(pgSql, params);
+        return rows;
+      },
+      get: async (...params: any[]) => {
+        const { rows } = await getExecutor().query(pgSql, params);
+        return rows[0];
+      },
+      run: async (...params: any[]) => {
+        const result = await getExecutor().query(pgSql, params);
+        return result;
+      }
+    };
+  },
+  // Direct pool execution (bypasses active tx — useful for non-critical audit logs/notifications)
+  poolPrepare: (sql: string) => {
     const pgSql = convertQuery(sql);
     return {
       all: async (...params: any[]) => {
@@ -48,17 +81,26 @@ const db = {
     };
   },
   exec: async (sql: string) => {
-    await pool.query(sql);
+    await getExecutor().query(sql);
   },
-  // Added transaction support
-  transaction: async (callback: (client: PoolClient) => Promise<void>) => {
+  // True ACID transaction support: routes all db.prepare() calls inside callback through the same PoolClient
+  transaction: async <T = void>(callback: (client: PoolClient) => Promise<T>): Promise<T> => {
+    const existingClient = txStorage.getStore();
+    if (existingClient) {
+      return callback(existingClient);
+    }
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      await callback(client);
+      const result = await txStorage.run(client, () => callback(client));
       await client.query('COMMIT');
+      return result;
     } catch (e) {
-      await client.query('ROLLBACK');
+      try {
+        await client.query('ROLLBACK');
+      } catch (rbErr) {
+        console.error("Rollback error:", rbErr);
+      }
       throw e;
     } finally {
       client.release();
@@ -296,7 +338,62 @@ export async function initDb() {
       actor TEXT,
       date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
+
+    CREATE TABLE IF NOT EXISTS financial_reports_archive (
+      id TEXT PRIMARY KEY,
+      period_type TEXT NOT NULL,
+      year INTEGER NOT NULL,
+      month INTEGER,
+      period_key TEXT UNIQUE NOT NULL,
+      status TEXT DEFAULT 'final',
+      total_revenue DOUBLE PRECISION DEFAULT 0,
+      gross_sales DOUBLE PRECISION DEFAULT 0,
+      total_returns DOUBLE PRECISION DEFAULT 0,
+      total_discount DOUBLE PRECISION DEFAULT 0,
+      net_profit DOUBLE PRECISION DEFAULT 0,
+      profit_margin DOUBLE PRECISION DEFAULT 0,
+      transactions_count INTEGER DEFAULT 0,
+      returns_count INTEGER DEFAULT 0,
+      avg_basket DOUBLE PRECISION DEFAULT 0,
+      cash_sales DOUBLE PRECISION DEFAULT 0,
+      card_sales DOUBLE PRECISION DEFAULT 0,
+      check_sales DOUBLE PRECISION DEFAULT 0,
+      debt_sales DOUBLE PRECISION DEFAULT 0,
+      customer_payments DOUBLE PRECISION DEFAULT 0,
+      supplier_payments DOUBLE PRECISION DEFAULT 0,
+      damages_loss DOUBLE PRECISION DEFAULT 0,
+      damages_count INTEGER DEFAULT 0,
+      net_cash_flow DOUBLE PRECISION DEFAULT 0,
+      profit_breakdown TEXT,
+      top_products TEXT,
+      top_customers TEXT,
+      monthly_breakdown TEXT,
+      notes TEXT DEFAULT '',
+      generated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
   `);
+
+  try {
+    await db.exec(`
+      ALTER TABLE financial_reports_archive
+        ALTER COLUMN total_revenue TYPE DOUBLE PRECISION,
+        ALTER COLUMN gross_sales TYPE DOUBLE PRECISION,
+        ALTER COLUMN total_returns TYPE DOUBLE PRECISION,
+        ALTER COLUMN total_discount TYPE DOUBLE PRECISION,
+        ALTER COLUMN net_profit TYPE DOUBLE PRECISION,
+        ALTER COLUMN profit_margin TYPE DOUBLE PRECISION,
+        ALTER COLUMN avg_basket TYPE DOUBLE PRECISION,
+        ALTER COLUMN cash_sales TYPE DOUBLE PRECISION,
+        ALTER COLUMN card_sales TYPE DOUBLE PRECISION,
+        ALTER COLUMN check_sales TYPE DOUBLE PRECISION,
+        ALTER COLUMN debt_sales TYPE DOUBLE PRECISION,
+        ALTER COLUMN customer_payments TYPE DOUBLE PRECISION,
+        ALTER COLUMN supplier_payments TYPE DOUBLE PRECISION,
+        ALTER COLUMN damages_loss TYPE DOUBLE PRECISION,
+        ALTER COLUMN net_cash_flow TYPE DOUBLE PRECISION;
+    `);
+  } catch (e) {}
 
   try {
     await db.prepare('ALTER TABLE sales ADD COLUMN invoice_number INTEGER').run();
@@ -349,9 +446,77 @@ export async function initDb() {
 
   // Mixed payment columns
   try {
-    await db.prepare("ALTER TABLE sales ADD COLUMN cash_amount REAL DEFAULT 0").run();
-    await db.prepare("ALTER TABLE sales ADD COLUMN debt_amount REAL DEFAULT 0").run();
+    await db.prepare("ALTER TABLE sales ADD COLUMN cash_amount NUMERIC(14, 2) DEFAULT 0").run();
+    await db.prepare("ALTER TABLE sales ADD COLUMN debt_amount NUMERIC(14, 2) DEFAULT 0").run();
   } catch (e) {}
+
+  // Auto backup setting persistence
+  try {
+    await db.prepare("ALTER TABLE settings ADD COLUMN auto_backup BOOLEAN DEFAULT TRUE").run();
+  } catch (e) {}
+
+  // Atomic invoice number sequence (eliminates duplicate invoice numbers under concurrency)
+  try {
+    await db.exec(`
+      CREATE SEQUENCE IF NOT EXISTS sales_invoice_number_seq;
+      SELECT setval(
+        'sales_invoice_number_seq',
+        GREATEST(COALESCE((SELECT MAX(invoice_number) FROM sales), 0), 1),
+        COALESCE((SELECT MAX(invoice_number) FROM sales), 0) > 0
+      );
+    `);
+  } catch (e) {
+    console.warn("Invoice sequence init notice:", e);
+  }
+
+  // One-time safe upgrade from 32-bit REAL to exact NUMERIC(14, 2) / NUMERIC(12, 3)
+  try {
+    const numericMigrations: Array<[string, string, string, number]> = [
+      ['suppliers', 'debt', 'NUMERIC(14, 2)', 2],
+      ['products', 'price', 'NUMERIC(14, 2)', 2],
+      ['products', 'cost_price', 'NUMERIC(14, 2)', 2],
+      ['products', 'qty', 'NUMERIC(12, 3)', 3],
+      ['customers', 'debt', 'NUMERIC(14, 2)', 2],
+      ['sales', 'total', 'NUMERIC(14, 2)', 2],
+      ['sales', 'check_amount', 'NUMERIC(14, 2)', 2],
+      ['sales', 'subtotal', 'NUMERIC(14, 2)', 2],
+      ['sales', 'discount', 'NUMERIC(14, 2)', 2],
+      ['sales', 'cash_amount', 'NUMERIC(14, 2)', 2],
+      ['sales', 'debt_amount', 'NUMERIC(14, 2)', 2],
+      ['sale_items', 'price', 'NUMERIC(14, 2)', 2],
+      ['sale_items', 'cost_price', 'NUMERIC(14, 2)', 2],
+      ['sale_items', 'qty', 'NUMERIC(12, 3)', 3],
+      ['payments', 'amount', 'NUMERIC(14, 2)', 2],
+      ['stock_movements', 'quantity', 'NUMERIC(12, 3)', 3],
+      ['stock_movements', 'cost_price', 'NUMERIC(14, 2)', 2],
+      ['customer_history', 'amount', 'NUMERIC(14, 2)', 2],
+      ['supplier_history', 'amount', 'NUMERIC(14, 2)', 2],
+      ['draft_sales', 'discount', 'NUMERIC(14, 2)', 2],
+      ['draft_sales', 'total', 'NUMERIC(14, 2)', 2],
+      ['product_lots', 'qty', 'NUMERIC(12, 3)', 3],
+      ['product_lots', 'cost_price', 'NUMERIC(14, 2)', 2],
+      ['customer_returns', 'qty', 'NUMERIC(12, 3)', 3],
+      ['customer_returns', 'price', 'NUMERIC(14, 2)', 2],
+      ['customer_returns', 'cost_price', 'NUMERIC(14, 2)', 2],
+      ['customer_returns', 'total_refund', 'NUMERIC(14, 2)', 2],
+      ['customer_returns', 'profit_loss', 'NUMERIC(14, 2)', 2],
+    ];
+    const realCols = await db.prepare(`
+      SELECT table_name, column_name
+      FROM information_schema.columns
+      WHERE table_schema = 'public' AND data_type = 'real'
+    `).all() as any[];
+    const realSet = new Set(realCols.map((r: any) => `${r.table_name}.${r.column_name}`));
+    for (const [tbl, col, pgType, scale] of numericMigrations) {
+      if (realSet.has(`${tbl}.${col}`)) {
+        await db.exec(
+          `ALTER TABLE "${tbl}" ALTER COLUMN "${col}" TYPE ${pgType} USING ROUND(COALESCE("${col}", 0)::numeric, ${scale})`
+        );
+      }
+    }
+  } catch (e) {
+    console.warn("NUMERIC precision migration notice:", e);
+  }
 
   // Database Performance Indexes
   try {
@@ -416,21 +581,23 @@ export async function initDb() {
     console.error("Error auto-syncing product_lots:", e);
   }
 
-  // Ensure products.cost_price matches the latest lot for all products
+  // Keep products.cost_price synchronized as Weighted Average Cost (WAC) of active FIFO lots
   try {
     await db.prepare(`
       UPDATE products p
-      SET cost_price = sub.cost_price
+      SET cost_price = sub.wac
       FROM (
-        SELECT DISTINCT ON (product_id) product_id, cost_price
+        SELECT
+          product_id,
+          ROUND((SUM(qty * cost_price) / NULLIF(SUM(qty), 0))::numeric, 2) AS wac
         FROM product_lots
         WHERE qty > 0
-        ORDER BY product_id, created_at DESC
+        GROUP BY product_id
       ) sub
-      WHERE p.id = sub.product_id
+      WHERE p.id = sub.product_id AND sub.wac IS NOT NULL
     `).run();
   } catch (e) {
-    console.error("Error syncing latest lot cost price:", e);
+    console.error("Error syncing weighted average lot cost price:", e);
   }
 
   // Populate cost_price for past sale_items without one

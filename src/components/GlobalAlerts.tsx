@@ -1,39 +1,51 @@
 import React, { useMemo } from 'react';
 import { useStore, useAuthStore } from '../store/useStore';
-import { AlertTriangle, Clock, ShieldAlert } from 'lucide-react';
+import { Clock, ShieldAlert } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { cn } from '../utils';
+import { cn, formatNumber } from '../utils';
 
 export function GlobalAlerts() {
   const { checks, customers } = useStore();
-  const { language } = useAuthStore();
+  const { language, user } = useAuthStore();
+
+  const isAdmin = user?.role === 'admin' || user?.id === 'admin' || user?.username?.toLowerCase() === 'gamra';
+  const perms = user?.permissions || {};
+  const canSeeCustomers = isAdmin || user?.role === 'manager' || Boolean(perms.customers);
+  const canSeeSupplierDebt = isAdmin || user?.role === 'manager' || Boolean(perms.viewSupplierDebtAmount);
 
   const checksDueSoon = useMemo(() => {
+    if (!canSeeCustomers && !canSeeSupplierDebt) return [];
     const today = new Date();
     today.setHours(0, 0, 0, 0);
     const sevenDaysFromNow = new Date(today);
     sevenDaysFromNow.setDate(today.getDate() + 7);
 
-    return checks.filter(c => {
-      if ((c as any).checkStatus && (c as any).checkStatus !== 'PENDING') return false;
+    return (checks || []).filter(c => {
+      if (c.partyRole === 'supplier' && !canSeeSupplierDebt) return false;
+      if (c.partyRole !== 'supplier' && !canSeeCustomers) return false;
+      const st = String((c as any).checkStatus || (c as any).status || 'PENDING').toUpperCase();
+      if (st !== 'PENDING' && st !== 'EN_ATTENTE') return false;
       if (!(c as any).checkDueDate) return false;
       const dueDate = new Date((c as any).checkDueDate);
+      if (isNaN(dueDate.getTime())) return false;
       dueDate.setHours(0, 0, 0, 0);
       return dueDate <= sevenDaysFromNow;
     }).sort((a: any, b: any) => new Date(a.checkDueDate).getTime() - new Date(b.checkDueDate).getTime());
-  }, [checks]);
+  }, [checks, canSeeCustomers, canSeeSupplierDebt]);
 
   const customersDueSoon = useMemo(() => {
+    if (!canSeeCustomers) return [];
     const today = new Date();
     today.setHours(0, 0, 0, 0);
     const threeDaysFromNow = new Date(today);
     threeDaysFromNow.setDate(today.getDate() + 3);
 
-    return customers.filter(c => {
-      if (!c.debt || c.debt <= 0) return false;
+    return (customers || []).filter(c => {
+      if (!c.debt || Number(c.debt) <= 0.005) return false;
       const cDueDate = c.dueDate || (c as any).due_date;
       if (!cDueDate) return false;
       const dueDate = new Date(cDueDate);
+      if (isNaN(dueDate.getTime())) return false;
       dueDate.setHours(0, 0, 0, 0);
       return dueDate <= threeDaysFromNow;
     }).sort((a: any, b: any) => {
@@ -41,7 +53,7 @@ export function GlobalAlerts() {
       const bDate = new Date(b.dueDate || (b as any).due_date);
       return aDate.getTime() - bDate.getTime();
     });
-  }, [customers]);
+  }, [customers, canSeeCustomers]);
 
   if (checksDueSoon.length === 0 && customersDueSoon.length === 0) return null;
 
@@ -93,7 +105,7 @@ export function GlobalAlerts() {
                         {c.partyRole === 'supplier' ? (language === 'ar' ? 'مورد' : 'Fournisseur') : (language === 'ar' ? 'زبون' : 'Client')}
                       </span>
                       <span className="max-w-[130px] truncate">{c.checkOwner || c.partyName || c.checkNumber || 'Chèque'}</span>
-                      <span className="font-bold">{c.total || 0} DH</span>
+                      <span className="font-bold">{formatNumber(Number(c.total || 0))} DH</span>
                       <span className={cn("text-[9px] font-black px-1.5 py-0.5 rounded", isOverdue ? "bg-black/30 text-white" : isToday ? "bg-black/20 text-white" : "bg-red-100 text-red-700")}>
                         {isOverdue 
                           ? (language === 'ar' ? `متأخر (${Math.abs(diffDays)} ي)` : `En retard (${Math.abs(diffDays)} j)`)
@@ -129,7 +141,11 @@ export function GlobalAlerts() {
               <div className="flex flex-wrap gap-2">
                 {customersDueSoon.map((c: any) => {
                   const cDueDate = c.dueDate || c.due_date;
-                  const isOverdue = new Date(cDueDate) < new Date();
+                  const dueDay = new Date(cDueDate);
+                  const todayDay = new Date();
+                  dueDay.setHours(0, 0, 0, 0);
+                  todayDay.setHours(0, 0, 0, 0);
+                  const isOverdue = dueDay < todayDay;
                   return (
                     <div key={c.id} className={cn(
                       "px-3 py-1.5 rounded-lg text-[11px] font-bold border flex items-center gap-2 transition-all hover:-translate-y-0.5 cursor-help",

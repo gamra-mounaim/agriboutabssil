@@ -326,9 +326,9 @@ export default function HistoryView({
   const [isCopied, setIsCopied] = useState(false);
 
   const isGamraAdmin = isViewingAsGamra || currentUserRole === 'admin' || currentUser?.role === 'admin' || currentUser?.username?.toLowerCase() === 'gamra' || currentUser?.id === 'admin';
-  const canViewAll = isGamraAdmin || currentUserRole === 'admin' || currentUserRole === 'manager' || permissions?.history !== false;
+  const canViewAll = isGamraAdmin || currentUserRole === 'admin' || currentUserRole === 'manager' || permissions?.history === true;
 
-  // Print Invoice helper
+  // Print Invoice helper (forwards split amounts for accurate MIXTE reprints)
   const printInvoice = (sale: Sale) => {
     const customer = customers.find(c => c.id === sale.customerId);
     const staff = appUsers.find(u => u.id === sale.staffId);
@@ -344,8 +344,11 @@ export default function HistoryView({
       clientName: customer?.name || (sale as any).customerName,
       clientPhone: customer?.phone,
       clientAddress: customer?.address,
-      staffName: staff?.email || (sale as any).staffName,
+      staffName: staff?.username || staff?.email || (sale as any).staffName,
       paymentMethod: sale.paymentMethod?.toUpperCase(),
+      cashAmount: sale.cashAmount,
+      checkAmount: sale.checkAmount,
+      debtAmount: sale.debtAmount,
       checkNumber: sale.checkNumber,
       checkOwner: sale.checkOwner
     }, language, settings);
@@ -774,12 +777,12 @@ export default function HistoryView({
     });
   }, [payments, canViewAll, currentUser?.id, timePreset, filterMonth, filterYear, selectedActor, searchHistory, customers]);
 
-  // KPI Metrics calculation
+  // KPI Metrics calculation (explicit numeric coercion)
   const statsMetrics = useMemo(() => {
     const totalOps = filteredActivities.length;
-    const totalSalesAmount = filteredSales.reduce((acc, s) => acc + (s.total || 0), 0);
+    const totalSalesAmount = filteredSales.reduce((acc, s) => acc + (Number(s.total) || 0), 0);
     const salesCount = filteredSales.length;
-    const totalPaymentsAmount = filteredPayments.reduce((acc, p) => acc + (p.amount || 0), 0);
+    const totalPaymentsAmount = filteredPayments.reduce((acc, p) => acc + (Number(p.amount) || 0), 0);
     const paymentsCount = filteredPayments.length;
     const stockOps = filteredActivities.filter(a => a.type === 'STOCK').length;
     const priceOps = filteredActivities.filter(a => a.type === 'PRODUCT' && ((a.details || '').includes('Prix') || (a.details || '').includes('Price') || (a.details || '').includes('Coût') || (a.details || '').includes('Cost'))).length;
@@ -1494,20 +1497,30 @@ export default function HistoryView({
                         </div>
                       </td>
                       <td className="p-4">
-                        <span className={cn(
-                          "inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider border",
-                          sale.paymentMethod === 'CHECK'
-                            ? "bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-950/40 dark:border-purple-800"
-                            : "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:border-emerald-800"
-                        )}>
-                          {sale.paymentMethod === 'CHECK' ? <CreditCard className="w-3 h-3" /> : <DollarSign className="w-3 h-3" />}
-                          {sale.paymentMethod === 'CHECK' ? l.check : l.cash}
-                        </span>
-                        {sale.paymentMethod === 'CHECK' && (
-                          <div className="text-[10px] font-mono text-text-secondary mt-1">
-                            {sale.checkNumber} | {sale.checkOwner}
-                          </div>
-                        )}
+                        {(() => {
+                          const m = (sale.paymentMethod || 'cash').toLowerCase();
+                          const badgeMap: Record<string, { cls: string; text: string }> = {
+                            check: { cls: "bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-950/40 dark:border-purple-800", text: l.check },
+                            debt: { cls: "bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:border-rose-800", text: language === 'ar' ? 'كريدي' : 'Crédit' },
+                            card: { cls: "bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/40 dark:border-blue-800", text: language === 'ar' ? 'بطاقة' : 'Carte' },
+                            mixte: { cls: "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:border-amber-800", text: 'Mixte' },
+                            cash: { cls: "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:border-emerald-800", text: l.cash },
+                          };
+                          const b = badgeMap[m] || badgeMap.cash;
+                          return (
+                            <>
+                              <span className={cn("inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider border", b.cls)}>
+                                {m === 'check' || m === 'card' ? <CreditCard className="w-3 h-3" /> : <DollarSign className="w-3 h-3" />}
+                                {b.text}
+                              </span>
+                              {(m === 'check' || (m === 'mixte' && Number(sale.checkAmount || 0) > 0)) && sale.checkNumber && (
+                                <div className="text-[10px] font-mono text-text-secondary mt-1">
+                                  {sale.checkNumber} | {sale.checkOwner}
+                                </div>
+                              )}
+                            </>
+                          );
+                        })()}
                       </td>
                       <td className={cn("p-4", language === 'ar' ? "text-left" : "text-right")}>
                         <div className="text-base font-black text-text-main font-mono">
@@ -1562,20 +1575,28 @@ export default function HistoryView({
                         </div>
                       </td>
                       <td className="p-4">
-                        <span className={cn(
-                          "inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider border",
-                          (p as any).paymentMethod === 'CHECK'
-                            ? "bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-950/40 dark:border-purple-800"
-                            : "bg-teal-50 text-teal-700 border-teal-200 dark:bg-teal-950/40 dark:border-teal-800"
-                        )}>
-                          {(p as any).paymentMethod === 'CHECK' ? <CreditCard className="w-3 h-3" /> : <DollarSign className="w-3 h-3" />}
-                          {(p as any).paymentMethod === 'CHECK' ? l.check : l.cash}
-                        </span>
-                        {(p as any).paymentMethod === 'CHECK' && (
-                          <div className="text-[10px] font-mono text-text-secondary mt-1">
-                            {(p as any).checkNumber} | {(p as any).checkOwner}
-                          </div>
-                        )}
+                        {(() => {
+                          const pm = String((p as any).paymentMethod || (p as any).payment_method || 'cash').toLowerCase();
+                          const isCheck = pm === 'check';
+                          return (
+                            <>
+                              <span className={cn(
+                                "inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider border",
+                                isCheck
+                                  ? "bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-950/40 dark:border-purple-800"
+                                  : "bg-teal-50 text-teal-700 border-teal-200 dark:bg-teal-950/40 dark:border-teal-800"
+                              )}>
+                                {isCheck ? <CreditCard className="w-3 h-3" /> : <DollarSign className="w-3 h-3" />}
+                                {isCheck ? l.check : l.cash}
+                              </span>
+                              {isCheck && (
+                                <div className="text-[10px] font-mono text-text-secondary mt-1">
+                                  {(p as any).checkNumber} | {(p as any).checkOwner}
+                                </div>
+                              )}
+                            </>
+                          );
+                        })()}
                       </td>
                       <td className={cn("p-4", language === 'ar' ? "text-left" : "text-right")}>
                         <div className="text-base font-black text-teal-600 dark:text-teal-400 font-mono">

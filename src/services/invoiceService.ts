@@ -380,24 +380,49 @@ export const generateInvoicePDF = (data: InvoiceData, language: string = 'en', s
     doc.text(`${formatNumber(data.total)} DH`, pageWidth - margin - 4, finalY + 9, { align: 'right' });
   }
 
-  // Payment details / Check remaining debt (if applicable)
+  // Payment details / Mixed & partial check breakdown (never ignore cashAmount!)
   let payY = finalY + (discountVal > 0 ? 32 : 18);
-  if (data.checkAmount !== undefined && data.checkAmount !== null && data.checkAmount < data.total) {
-    doc.setFontSize(8);
-    doc.setTextColor(100, 116, 139);
-    doc.setFont('helvetica', 'normal');
-    doc.text('Payé par chèque:', totalsBoxX + 4, payY);
-    doc.setFont('helvetica', 'bold');
-    doc.setTextColor(30, 41, 59);
-    doc.text(`${formatNumber(data.checkAmount)} DH`, pageWidth - margin - 4, payY, { align: 'right' });
+  const cashPaid = Number(data.cashAmount || 0);
+  const checkPaid = Number(data.checkAmount || 0);
+  const totalNet = Number(data.total || 0);
+  const remainingCredit =
+    data.debtAmount !== undefined && data.debtAmount !== null
+      ? Math.max(0, Number(data.debtAmount))
+      : Math.max(0, Math.round((totalNet - cashPaid - checkPaid) * 100) / 100);
 
-    payY += 5;
-    doc.setFont('helvetica', 'normal');
-    doc.setTextColor(100, 116, 139);
-    doc.text('Reste à payer (Crédit):', totalsBoxX + 4, payY);
-    doc.setFont('helvetica', 'bold');
-    doc.setTextColor(220, 38, 38);
-    doc.text(`${formatNumber(data.total - data.checkAmount)} DH`, pageWidth - margin - 4, payY, { align: 'right' });
+  const isMixte = String(data.paymentMethod || '').toUpperCase() === 'MIXTE';
+  const isPartialCheck = String(data.paymentMethod || '').toUpperCase() === 'CHECK' && checkPaid > 0 && checkPaid < totalNet;
+
+  if (isMixte || isPartialCheck) {
+    if (cashPaid > 0) {
+      doc.setFontSize(8);
+      doc.setTextColor(100, 116, 139);
+      doc.setFont('helvetica', 'normal');
+      doc.text('Payé en espèces:', totalsBoxX + 4, payY);
+      doc.setFont('helvetica', 'bold');
+      doc.setTextColor(30, 41, 59);
+      doc.text(`${formatNumber(cashPaid)} DH`, pageWidth - margin - 4, payY, { align: 'right' });
+      payY += 5;
+    }
+    if (checkPaid > 0) {
+      doc.setFontSize(8);
+      doc.setTextColor(100, 116, 139);
+      doc.setFont('helvetica', 'normal');
+      doc.text('Payé par chèque:', totalsBoxX + 4, payY);
+      doc.setFont('helvetica', 'bold');
+      doc.setTextColor(30, 41, 59);
+      doc.text(`${formatNumber(checkPaid)} DH`, pageWidth - margin - 4, payY, { align: 'right' });
+      payY += 5;
+    }
+    if (remainingCredit > 0.005) {
+      doc.setFontSize(8);
+      doc.setFont('helvetica', 'normal');
+      doc.setTextColor(100, 116, 139);
+      doc.text('Reste à payer (Crédit):', totalsBoxX + 4, payY);
+      doc.setFont('helvetica', 'bold');
+      doc.setTextColor(220, 38, 38);
+      doc.text(`${formatNumber(remainingCredit)} DH`, pageWidth - margin - 4, payY, { align: 'right' });
+    }
   }
 
   // Payment method and staff on the bottom-left opposite totals
@@ -656,10 +681,8 @@ export const generateGlobalCustomerReportPDF = (data: GlobalReportData, language
   const noteImg = renderTextToImg(confidentialityNote, { size: 8, color: '#94a3b8' });
   doc.addImage(noteImg, 'PNG', (pageWidth - 80) / 2, pageHeight - margin, 80, 3);
 
-  // Save
+  // Save (single download)
   const filename = `Global_Debt_Report_${new Date().toISOString().split('T')[0]}.pdf`;
-  doc.save(filename);
-
   doc.save(filename);
 };
 
@@ -884,23 +907,26 @@ export const generateTransactionReceiptPDF = (data: TransactionReceiptData, lang
 
   // Description and Amount using AutoTable for a clean look
   let displayDescription = data.description;
+  const isCheckPay = String(data.paymentMethod || '').toUpperCase() === 'CHECK';
   if (displayDescription === 'Payment Received') {
     if (isAr) {
-      displayDescription = data.paymentMethod === 'CHECK' ? 'دفع بواسطة شيك' : 'دفع نقدي';
+      displayDescription = isCheckPay ? 'دفع بواسطة شيك' : 'دفع نقدي';
       if (data.checkNumber) displayDescription += ` رقم ` + data.checkNumber;
       if (data.checkOwner) displayDescription += ` - ` + data.checkOwner;
     } else {
-      displayDescription = data.paymentMethod === 'CHECK' ? 'Paiement par chèque' : 'Paiement en espèces';
+      displayDescription = isCheckPay ? 'Paiement par chèque' : 'Paiement en espèces';
       if (data.checkNumber) displayDescription += ` N° ` + data.checkNumber;
       if (data.checkOwner) displayDescription += ` - ` + data.checkOwner;
     }
   }
 
-  const tableHead = isAr ? [['البيان', 'المبلغ']] : [['Désignation', 'Montant']];
+  const amountNum = Number(data.amount || 0);
+  // Fixed Arabic column header order to match RTL body columns [Amount, Description]
+  const tableHead = isAr ? [['المبلغ', 'البيان']] : [['Désignation', 'Montant']];
   const tableBody = isAr ? [
-    [`${data.amount.toFixed(2)} DH`, displayDescription]
+    [`${amountNum.toFixed(2)} DH`, displayDescription]
   ] : [
-    [displayDescription, `${data.amount.toFixed(2)} DH`]
+    [displayDescription, `${amountNum.toFixed(2)} DH`]
   ];
 
   autoTable(doc, {
@@ -1060,14 +1086,20 @@ export const generateDamagesReportPDF = (data: any[], totalValue: number, langua
     ["Date", "Produit", "Qté", "Coût Unitaire", "Perte Totale", "Motif"] : 
     ["Date", "Product", "Qty", "Unit Cost", "Total Loss", "Reason"];
 
-  const tableRows = data.map(d => [
-    new Date(d.timestamp).toLocaleDateString(),
-    d.productName || '',
-    String(d.quantity || 0),
-    `${(d.costPrice || 0).toFixed(2)} DH`,
-    `${((d.quantity || 0) * (d.costPrice || 0)).toFixed(2)} DH`,
-    (d.reason || '').replace('[DAMAGE] ', '')
-  ]);
+  const safeRows = Array.isArray(data) ? data : [];
+  const tableRows = safeRows.map(d => {
+    const qty = Number(d.quantity ?? d.qty ?? 0);
+    const cost = Number(d.costPrice ?? d.cost_price ?? 0);
+    const dt = d.timestamp || d.date;
+    return [
+      dt ? new Date(dt).toLocaleDateString() : '-',
+      d.productName || d.product_name || '',
+      String(qty),
+      `${cost.toFixed(2)} DH`,
+      `${(qty * cost).toFixed(2)} DH`,
+      (d.reason || '').replace('[DAMAGE] ', '')
+    ];
+  });
 
   autoTable(doc, {
     startY: 50,
@@ -1253,6 +1285,233 @@ export const generateFinancialDashboardPDF = (data: {
   }
 
   doc.save(`Synthese_Financiere_${new Date().toISOString().split('T')[0]}.pdf`);
+};
+
+export const generatePeriodArchiveReportPDF = (data: {
+  report: any;
+  periodLabel: string;
+  shopName?: string;
+  currency?: string;
+  language?: string;
+  canSeeProfits?: boolean;
+}) => {
+  const {
+    report,
+    periodLabel,
+    shopName = SHOP_DETAILS.name,
+    currency = 'DH',
+    language = 'fr',
+    canSeeProfits = true
+  } = data;
+
+  const isAr = language === 'ar';
+  const isYearly = report.periodType === 'yearly';
+  const doc = new jsPDF('p', 'mm', 'a4');
+  const pageWidth = doc.internal.pageSize.getWidth();
+
+  // Header Banner (Deep Slate/Emerald for Yearly, Emerald for Monthly)
+  if (isYearly) {
+    doc.setFillColor(15, 23, 42);
+  } else {
+    doc.setFillColor(5, 150, 105);
+  }
+  doc.rect(0, 0, pageWidth, 34, 'F');
+
+  doc.setTextColor(255, 255, 255);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(17);
+  doc.text(shopName || 'AGRI BOUTABSSIL', 15, 13);
+
+  doc.setFontSize(11);
+  doc.setFont('helvetica', 'normal');
+  const titleFr = isYearly ? `BILAN ANNUEL ARCHIVE — ${periodLabel}` : `RAPPORT MENSUEL — ${periodLabel}`;
+  doc.text(titleFr, 15, 22);
+
+  doc.setFontSize(8.5);
+  const statusLabel = report.status === 'live' ? 'EN COURS' : 'ARCHIVE OFFICIEL';
+  doc.text(`${statusLabel}  |  Edité le ${new Date().toLocaleDateString('fr-FR')}`, 15, 29);
+
+  // 1. Key Financial Summary Table
+  const summaryRows: any[] = [
+    [isAr ? 'إجمالي المبيعات الخام' : 'Ventes Brutes (Avant retours)', `${formatNumber(report.grossSales)} ${currency}`],
+    [isAr ? 'المرتجعات والردود' : `Retours Clients (${report.returnsCount || 0})`, `- ${formatNumber(report.totalReturns)} ${currency}`],
+    [isAr ? 'صافي رقم المعاملات (CA Net)' : 'Chiffre d\'Affaires Net', `${formatNumber(report.totalRevenue)} ${currency}`],
+    [isAr ? 'مجموع التخفيضات (Remises)' : 'Total des Remises Accordées', `${formatNumber(report.totalDiscount)} ${currency}`],
+    [isAr ? 'عدد الفواتير / متوسط الفاتورة' : 'Nombre de Ventes / Panier Moyen', `${report.transactionsCount || 0} ventes  (${formatNumber(report.avgBasket)} ${currency} / vente)`],
+  ];
+
+  if (canSeeProfits) {
+    summaryRows.push(
+      [isAr ? 'الربح الصافي المحقق' : 'Bénéfice Net Réalisé', `${formatNumber(report.netProfit)} ${currency}`],
+      [isAr ? 'نسبة هامش الربح' : 'Taux de Marge Nette', `${Number(report.profitMargin || 0).toFixed(1)} %`]
+    );
+  }
+
+  summaryRows.push(
+    [isAr ? 'السيولة الصافية (Trésorerie Nette)' : 'Trésorerie Nette (Flux de Caisse)', `${formatNumber(report.netCashFlow)} ${currency}`],
+    [isAr ? 'تحصيلات ديون الزبائن' : 'Règlements Clients Encaissés', `+ ${formatNumber(report.customerPayments)} ${currency}`],
+    [isAr ? 'أداءات الموردين (نقداً)' : 'Paiements Fournisseurs (Espèces)', `- ${formatNumber(report.supplierPayments)} ${currency}`],
+    [isAr ? 'خسائر التلف والضياع' : `Pertes & Avaries (${report.damagesCount || 0})`, `- ${formatNumber(report.damagesLoss)} ${currency}`]
+  );
+
+  autoTable(doc, {
+    startY: 41,
+    head: [[isAr ? 'المؤشر المالي' : 'Indicateur Financier', isAr ? 'القيمة' : 'Montant / Valeur']],
+    body: summaryRows,
+    theme: 'striped',
+    headStyles: { fillColor: isYearly ? [15, 23, 42] : [5, 150, 105], fontSize: 10 },
+    styles: { fontSize: 9.2, cellPadding: 3 },
+    columnStyles: { 1: { halign: 'right', fontStyle: 'bold' } },
+    didParseCell: (cellData: any) => prepareArabicCell(cellData),
+    didDrawCell: (cellData: any) => drawArabicCell(doc, cellData)
+  });
+
+  // 2. Payment Methods Breakdown
+  let currentY = (doc as any).lastAutoTable.finalY + 8;
+  autoTable(doc, {
+    startY: currentY,
+    head: [[
+      isAr ? 'نقداً (Espèces)' : 'Ventes Espèces',
+      isAr ? 'بطاقة (Carte)' : 'Ventes Carte',
+      isAr ? 'شيك (Chèque)' : 'Ventes Chèque',
+      isAr ? 'كريدي (Crédit)' : 'Ventes Crédit'
+    ]],
+    body: [[
+      `${formatNumber(report.cashSales)} ${currency}`,
+      `${formatNumber(report.cardSales)} ${currency}`,
+      `${formatNumber(report.checkSales)} ${currency}`,
+      `${formatNumber(report.debtSales)} ${currency}`
+    ]],
+    theme: 'grid',
+    headStyles: { fillColor: [30, 41, 59], halign: 'center', fontSize: 9 },
+    bodyStyles: { halign: 'center', fontStyle: 'bold', fontSize: 9.5 },
+    didParseCell: (cellData: any) => prepareArabicCell(cellData),
+    didDrawCell: (cellData: any) => drawArabicCell(doc, cellData)
+  });
+
+  currentY = (doc as any).lastAutoTable.finalY + 8;
+
+  // 3. Monthly Breakdown Table (for Yearly Reports)
+  const monthNamesFr = ['Janvier', 'Février', 'Mars', 'Avril', 'Mai', 'Juin', 'Juillet', 'Août', 'Septembre', 'Octobre', 'Novembre', 'Décembre'];
+  if (isYearly && Array.isArray(report.monthlyBreakdown) && report.monthlyBreakdown.length > 0) {
+    const mHead = canSeeProfits
+      ? [[isAr ? 'الشهر' : 'Mois', isAr ? 'الفواتير' : 'Ventes', isAr ? 'رقم المعاملات' : 'CA Net', isAr ? 'الربح الصافي' : 'Bénéfice Net', isAr ? 'المرتجعات' : 'Retours', isAr ? 'التلف' : 'Avaries']]
+      : [[isAr ? 'الشهر' : 'Mois', isAr ? 'الفواتير' : 'Ventes', isAr ? 'رقم المعاملات' : 'CA Net', isAr ? 'المرتجعات' : 'Retours', isAr ? 'التلف' : 'Avaries']];
+
+    const mBody = report.monthlyBreakdown.map((m: any) => {
+      const mName = monthNamesFr[(m.month || 1) - 1] || `M${m.month}`;
+      if (canSeeProfits) {
+        return [
+          mName,
+          String(m.transactions || 0),
+          `${formatNumber(m.revenue)} ${currency}`,
+          `${formatNumber(m.profit)} ${currency}`,
+          `${formatNumber(m.returns)} ${currency}`,
+          `${formatNumber(m.damages)} ${currency}`
+        ];
+      }
+      return [
+        mName,
+        String(m.transactions || 0),
+        `${formatNumber(m.revenue)} ${currency}`,
+        `${formatNumber(m.returns)} ${currency}`,
+        `${formatNumber(m.damages)} ${currency}`
+      ];
+    });
+
+    autoTable(doc, {
+      startY: currentY,
+      head: mHead,
+      body: mBody,
+      theme: 'striped',
+      headStyles: { fillColor: [5, 150, 105], fontSize: 8.5 },
+      styles: { fontSize: 8.5, cellPadding: 2.5 },
+      columnStyles: {
+        1: { halign: 'center' },
+        2: { halign: 'right', fontStyle: 'bold' },
+        3: { halign: 'right', fontStyle: 'bold' },
+        4: { halign: 'right' },
+        5: { halign: 'right' }
+      },
+      didParseCell: (cellData: any) => prepareArabicCell(cellData),
+      didDrawCell: (cellData: any) => drawArabicCell(doc, cellData)
+    });
+    currentY = (doc as any).lastAutoTable.finalY + 8;
+  }
+
+  // 4. Top Products
+  if (Array.isArray(report.topProducts) && report.topProducts.length > 0) {
+    if (currentY > 235) {
+      doc.addPage();
+      currentY = 18;
+    }
+    const pHead = canSeeProfits
+      ? [[isAr ? 'أكثر المنتجات مبيعاً' : 'Top Produits Vendus', isAr ? 'الكمية' : 'Qté', isAr ? 'المداخيل' : 'Chiffre d\'Affaires', isAr ? 'الربح' : 'Bénéfice']]
+      : [[isAr ? 'أكثر المنتجات مبيعاً' : 'Top Produits Vendus', isAr ? 'الكمية' : 'Qté', isAr ? 'المداخيل' : 'Chiffre d\'Affaires']];
+
+    const pBody = report.topProducts.slice(0, 8).map((p: any) => canSeeProfits
+      ? [p.name || '-', String(p.qty || 0), `${formatNumber(p.totalRevenue)} ${currency}`, `${formatNumber(p.profit)} ${currency}`]
+      : [p.name || '-', String(p.qty || 0), `${formatNumber(p.totalRevenue)} ${currency}`]
+    );
+
+    autoTable(doc, {
+      startY: currentY,
+      head: pHead,
+      body: pBody,
+      theme: 'striped',
+      headStyles: { fillColor: [16, 185, 129], fontSize: 9 },
+      styles: { fontSize: 8.5, cellPadding: 2.5 },
+      columnStyles: { 1: { halign: 'center' }, 2: { halign: 'right', fontStyle: 'bold' }, 3: { halign: 'right', fontStyle: 'bold' } },
+      didParseCell: (cellData: any) => prepareArabicCell(cellData),
+      didDrawCell: (cellData: any) => drawArabicCell(doc, cellData)
+    });
+    currentY = (doc as any).lastAutoTable.finalY + 8;
+  }
+
+  // 5. Top Customers
+  if (Array.isArray(report.topCustomers) && report.topCustomers.length > 0) {
+    if (currentY > 245) {
+      doc.addPage();
+      currentY = 18;
+    }
+    autoTable(doc, {
+      startY: currentY,
+      head: [[isAr ? 'أفضل الزبائن' : 'Meilleurs Clients', isAr ? 'عدد الفواتير' : 'Factures', isAr ? 'المجموع' : 'Total Achats']],
+      body: report.topCustomers.slice(0, 5).map((c: any) => [
+        c.name || '-',
+        String(c.transactionsCount || 0),
+        `${formatNumber(c.totalSpent)} ${currency}`
+      ]),
+      theme: 'striped',
+      headStyles: { fillColor: [79, 70, 229], fontSize: 9 },
+      styles: { fontSize: 8.5, cellPadding: 2.5 },
+      columnStyles: { 1: { halign: 'center' }, 2: { halign: 'right', fontStyle: 'bold' } },
+      didParseCell: (cellData: any) => prepareArabicCell(cellData),
+      didDrawCell: (cellData: any) => drawArabicCell(doc, cellData)
+    });
+    currentY = (doc as any).lastAutoTable.finalY + 8;
+  }
+
+  // 6. Optional Archive Notes
+  if (report.notes && String(report.notes).trim()) {
+    if (currentY > 255) {
+      doc.addPage();
+      currentY = 18;
+    }
+    autoTable(doc, {
+      startY: currentY,
+      head: [[isAr ? 'ملاحظات الأرشيف' : 'Notes & Observations d\'Archive']],
+      body: [[String(report.notes).trim()]],
+      theme: 'grid',
+      headStyles: { fillColor: [71, 85, 105], fontSize: 9 },
+      styles: { fontSize: 9, cellPadding: 3.5 },
+      didParseCell: (cellData: any) => prepareArabicCell(cellData),
+      didDrawCell: (cellData: any) => drawArabicCell(doc, cellData)
+    });
+  }
+
+  const safeKey = String(report.periodKey || 'rapport').replace(/[^a-zA-Z0-9_-]/g, '_');
+  doc.save(`${isYearly ? 'Bilan_Annuel' : 'Rapport_Mensuel'}_${safeKey}.pdf`);
 };
 
 

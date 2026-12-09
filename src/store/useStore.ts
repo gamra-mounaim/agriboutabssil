@@ -32,6 +32,15 @@ export const useAuthStore = create<AuthState>()(
   )
 );
 
+interface SalesSummary {
+  totalRevenue: number;
+  totalDiscount: number;
+  cashCollected: number;
+  checksTotal: number;
+  totalDebt: number;
+  debtCount: number;
+}
+
 interface AppState {
   isSidebarOpen: boolean;
   toggleSidebar: () => void;
@@ -61,7 +70,12 @@ interface AppState {
 
   salesTotal: number;
   salesPage: number;
-  fetchSalesPage: (page: number, search?: string) => Promise<void>;
+  salesSummary: SalesSummary | null;
+  fetchSalesPage: (
+    page: number,
+    search?: string,
+    filters?: { startDate?: string; endDate?: string; paymentMethod?: string }
+  ) => Promise<void>;
 
   activitiesTotal: number;
   activitiesPage: number;
@@ -119,10 +133,16 @@ export const useStore = create<AppState>((set, get) => ({
 
   salesTotal: 0,
   salesPage: 1,
-  fetchSalesPage: async (page: number, search?: string) => {
+  salesSummary: null,
+  fetchSalesPage: async (page: number, search?: string, filters?: { startDate?: string; endDate?: string; paymentMethod?: string }) => {
     try {
-      const res = await api.getSales(page, 50, search) as any;
-      set({ sales: res.data || [], salesTotal: res.total || 0, salesPage: res.page || 1 });
+      const res = await api.getSales(page, 50, search, filters) as any;
+      set({
+        sales: res.data || [],
+        salesTotal: res.total || 0,
+        salesPage: res.page || 1,
+        salesSummary: res.summary || null,
+      });
     } catch (err) {
       console.error("Failed to fetch paginated sales", err);
     }
@@ -145,7 +165,7 @@ export const useStore = create<AppState>((set, get) => ({
   fetchData: async () => {
     const user = useAuthStore.getState().user;
     const isGamraOrAdmin = user?.role === 'admin' || user?.username?.toLowerCase() === 'gamra' || user?.id === 'admin';
-      const userId = !isGamraOrAdmin && user?.role !== 'admin' ? user?.id : undefined;
+    const userId = !isGamraOrAdmin && user?.role !== 'admin' ? user?.id : undefined;
     const fetchApi = async (fn: () => Promise<any>, fallback: any, name: string, retries = 3): Promise<any> => {
       try {
         return await fn();
@@ -174,7 +194,7 @@ export const useStore = create<AppState>((set, get) => ({
         fetchApi(api.getCategories, [], 'Categories'),
         fetchApi(api.getCustomers, [], 'Customers'),
         fetchApi(api.getSuppliers, [], 'Suppliers'),
-        fetchApi(() => api.getSales(1, 50), { data: [], total: 0, page: 1 }, 'Sales'),
+        fetchApi(() => api.getSales(1, 50), { data: [], total: 0, page: 1, summary: null }, 'Sales'),
         fetchApi(api.getChecks, [], 'Checks'),
         fetchApi(api.getPayments, [], 'Payments'),
         fetchApi(api.getStats, null, 'Stats'),
@@ -182,7 +202,7 @@ export const useStore = create<AppState>((set, get) => ({
         fetchApi(() => api.getActivityLogs(1, 50, userId), { data: [], total: 0, page: 1 }, 'Activity'),
         fetchApi(api.getSettings, null, 'Settings'),
         fetchApi(api.getNotifications, [], 'Notifications'),
-        fetchApi(api.getLatestBackup, null, 'LatestBackup'),
+        isGamraOrAdmin ? fetchApi(api.getLatestBackup, null, 'LatestBackup') : Promise.resolve(null),
         fetchApi(api.getDraftSales, [], 'Drafts')
       ]);
 
@@ -194,6 +214,7 @@ export const useStore = create<AppState>((set, get) => ({
         sales: sls?.data || [],
         salesTotal: sls?.total || 0,
         salesPage: sls?.page || 1,
+        salesSummary: sls?.summary || null,
         checks: Array.isArray(cks) ? cks : [],
         payments: Array.isArray(pymts) ? pymts : [],
         stats: stts,

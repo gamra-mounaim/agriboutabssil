@@ -99,33 +99,38 @@ export default function SupplierList({ permissions }: { permissions: any }) {
   const [adjustNote, setAdjustNote]             = useState('');
   const [submittingAdjust, setSubmittingAdjust] = useState(false);
 
-  // ── Derived totals ──
-  const totalDebt = useMemo(() => suppliers.reduce((s, x) => s + (x.debt || 0), 0), [suppliers]);
-  const totalSold = useMemo(() => suppliers.reduce((s, x) => s + (x.soldValue || 0), 0), [suppliers]);
-  const totalStock = useMemo(() => suppliers.reduce((s, x) => s + (x.stockValue || 0), 0), [suppliers]);
-  const totalProfit = useMemo(() => suppliers.reduce((s, x) => s + (x.profit || 0), 0), [suppliers]);
+  // ── Derived totals (separate positive payables from negative supplier prepayments) ──
+  const totalDebt = useMemo(() => suppliers.reduce((s, x) => s + Math.max(0, Number(x.debt || 0)), 0), [suppliers]);
+  const totalSold = useMemo(() => suppliers.reduce((s, x) => s + Number(x.soldValue || 0), 0), [suppliers]);
+  const totalStock = useMemo(() => suppliers.reduce((s, x) => s + Number(x.stockValue || 0), 0), [suppliers]);
+  const totalProfit = useMemo(() => suppliers.reduce((s, x) => s + Number(x.profit || 0), 0), [suppliers]);
 
-  const suppliersWithDebt = useMemo(() => suppliers.filter(s => s.debt > 0), [suppliers]);
+  const suppliersWithDebt = useMemo(() => suppliers.filter(s => Number(s.debt || 0) > 0.005), [suppliers]);
   const overdueSuppliers = useMemo(() => suppliers.filter(s => {
     const d = s.dueDate || s.due_date;
-    return s.debt > 0 && getDueDateStatus(d) === 'overdue';
+    return Number(s.debt || 0) > 0.005 && getDueDateStatus(d) === 'overdue';
   }), [suppliers]);
   const soonSuppliers = useMemo(() => suppliers.filter(s => {
     const d = s.dueDate || s.due_date;
-    return s.debt > 0 && getDueDateStatus(d) === 'soon';
+    return Number(s.debt || 0) > 0.005 && getDueDateStatus(d) === 'soon';
   }), [suppliers]);
 
-  // ── Derived checks data ──
+  // ── Derived checks data (only active/pending checks in pending total; safe null guards) ──
   const supplierChecks = useMemo(() => checks.filter(c => c.partyRole === 'supplier'), [checks]);
-  const totalChecksAmount = useMemo(() => supplierChecks.reduce((acc, c) => acc + (c.total || 0), 0), [supplierChecks]);
+  const totalChecksAmount = useMemo(() => supplierChecks
+    .filter(c => {
+      const st = String(c.checkStatus || c.status || 'PENDING').toUpperCase();
+      return st !== 'REJECTED' && st !== 'BOUNCED';
+    })
+    .reduce((acc, c) => acc + Number(c.total || 0), 0), [supplierChecks]);
 
   const filteredChecks = useMemo(() => {
     const q = checkSearch.toLowerCase().trim();
     if (!q) return supplierChecks;
     return supplierChecks.filter(c => 
-      c.partyName.toLowerCase().includes(q) ||
-      c.checkNumber.toLowerCase().includes(q) ||
-      (c.checkOwner && c.checkOwner.toLowerCase().includes(q))
+      (c.partyName || '').toLowerCase().includes(q) ||
+      (c.checkNumber || '').toLowerCase().includes(q) ||
+      (c.checkOwner || '').toLowerCase().includes(q)
     );
   }, [supplierChecks, checkSearch]);
 
@@ -167,15 +172,22 @@ export default function SupplierList({ permissions }: { permissions: any }) {
       });
   }, [suppliers, searchSupplier, sortKey, statusFilter]);
 
-  // ── Running balance in history ──
+  // ── Running balance in history (FIXED: matches BOTH 'DEBT' and backend 'CHARGE' + camelCase check fields!) ──
+  const isChargeRow = (h: any) => h.type === 'DEBT' || h.type === 'CHARGE';
+  const isCheckRow = (h: any) => {
+    const pm = String(h.paymentMethod || h.payment_method || '').toUpperCase();
+    return pm === 'CHECK' || h.description?.toLowerCase().includes('chèque') || h.description?.toLowerCase().includes('check');
+  };
+
   const historyWithBalance = useMemo(() => {
     if (!supplierHistory.length) return [];
     const sorted = [...supplierHistory].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
     let running = 0;
     return sorted.map(h => {
-      if (h.type === 'DEBT')    running += h.amount;
-      if (h.type === 'PAYMENT') running -= h.amount;
-      return { ...h, runningBalance: running };
+      const amt = Number(h.amount) || 0;
+      if (isChargeRow(h))      running += amt;
+      if (h.type === 'PAYMENT') running -= amt;
+      return { ...h, runningBalance: Math.round(running * 100) / 100 };
     }).reverse(); // show newest first
   }, [supplierHistory]);
 
@@ -184,8 +196,9 @@ export default function SupplierList({ permissions }: { permissions: any }) {
     let totalDebts = 0;
     let totalPayments = 0;
     supplierHistory.forEach(h => {
-      if (h.type === 'DEBT')    totalDebts += (h.amount || 0);
-      if (h.type === 'PAYMENT') totalPayments += (h.amount || 0);
+      const amt = Number(h.amount) || 0;
+      if (isChargeRow(h))      totalDebts += amt;
+      if (h.type === 'PAYMENT') totalPayments += amt;
     });
     return { totalDebts, totalPayments, count: supplierHistory.length };
   }, [supplierHistory]);
@@ -196,8 +209,8 @@ export default function SupplierList({ permissions }: { permissions: any }) {
     let check = 0;
     historyWithBalance.forEach(h => {
       if (h.type === 'PAYMENT') payment++;
-      if (h.type === 'DEBT')    debt++;
-      if (h.payment_method === 'CHECK' || h.description?.toLowerCase().includes('chèque') || h.description?.toLowerCase().includes('check')) check++;
+      if (isChargeRow(h))       debt++;
+      if (isCheckRow(h))        check++;
     });
     return { all: historyWithBalance.length, payment, debt, check };
   }, [historyWithBalance]);
@@ -207,13 +220,14 @@ export default function SupplierList({ permissions }: { permissions: any }) {
     const q = historySearch.trim().toLowerCase();
     return historyWithBalance.filter(h => {
       if (historyFilter === 'payment' && h.type !== 'PAYMENT') return false;
-      if (historyFilter === 'debt' && h.type !== 'DEBT') return false;
-      if (historyFilter === 'check' && h.payment_method !== 'CHECK' && !h.description?.toLowerCase().includes('chèque') && !h.description?.toLowerCase().includes('check')) return false;
+      if (historyFilter === 'debt' && !isChargeRow(h)) return false;
+      if (historyFilter === 'check' && !isCheckRow(h)) return false;
 
       if (q) {
         const matchDesc = h.description && h.description.toLowerCase().includes(q);
-        const matchCheck = h.check_number && h.check_number.toLowerCase().includes(q);
-        const matchAmount = h.amount && h.amount.toString().includes(q);
+        const chkNum = (h.checkNumber || h.check_number || '').toLowerCase();
+        const matchCheck = chkNum.includes(q);
+        const matchAmount = h.amount !== undefined && String(h.amount).includes(q);
         if (!matchDesc && !matchCheck && !matchAmount) return false;
       }
       return true;
@@ -260,10 +274,12 @@ export default function SupplierList({ permissions }: { permissions: any }) {
     e.preventDefault();
     if (!selectedSupplier) return;
     try {
-      await api.updateSupplier(selectedSupplier.id, { ...editForm, debt: selectedSupplier.debt });
+      // Do NOT send stale debt from profile edit form (prevents overwriting concurrent payments!)
+      await api.updateSupplier(selectedSupplier.id, { ...editForm });
       setIsEditingProfile(false);
       onRefresh();
-      setSelectedSupplier({ ...selectedSupplier, ...editForm });
+      const latest = suppliers.find(s => s.id === selectedSupplier.id) || selectedSupplier;
+      setSelectedSupplier({ ...latest, ...editForm });
       setMessage({ text: t.profileUpdated, type: 'success' });
     } catch { setMessage({ text: t.updateFailed, type: 'error' }); }
   };
@@ -302,7 +318,13 @@ export default function SupplierList({ permissions }: { permissions: any }) {
       setAdjustModal(null); setAdjustAmount(''); setAdjustMethod('CASH');
       setCheckNum('');
       setCheckOwner(''); setCheckBankSupplier(''); setDueDate(''); setAdjustNote('');
-      onRefresh();
+      await onRefresh();
+      if (selectedSupplier && selectedSupplier.id === adjustModal.supplier.id) {
+        try {
+          const freshHistory = await api.getSupplierHistory(selectedSupplier.id);
+          setSupplierHistory(freshHistory);
+        } catch {}
+      }
     } catch { setMessage({ text: language === 'ar' ? 'فشلت العملية.' : language === 'fr' ? 'Opération échouée.' : 'Operation failed.', type: 'error' }); }
     finally { setSubmittingAdjust(false); }
   };
@@ -1671,7 +1693,8 @@ export default function SupplierList({ permissions }: { permissions: any }) {
                           {/* Rows */}
                           {filteredSupplierHistory.map(h => {
                             const isPayment = h.type === 'PAYMENT';
-                            const isCheck = h.payment_method === 'CHECK' || h.description?.toLowerCase().includes('chèque') || h.description?.toLowerCase().includes('check');
+                            const isCheck = isCheckRow(h);
+                            const chkNum = (h as any).checkNumber || h.check_number;
                             const isReturn = (h.description || '').toLowerCase().includes('return') || (h.description || '').toLowerCase().includes('retour') || (h.description || '').toLowerCase().includes('إرجاع');
 
                             return (
@@ -1702,9 +1725,9 @@ export default function SupplierList({ permissions }: { permissions: any }) {
                                       <span className="font-black text-text-main text-sm truncate">
                                         {h.description}
                                       </span>
-                                      {isCheck && h.check_number && (
+                                      {isCheck && chkNum && (
                                         <span className="inline-flex items-center gap-1 bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 px-2 py-0.5 rounded-md text-[10px] font-bold">
-                                          <CreditCard className="w-3 h-3" /> #{h.check_number}
+                                          <CreditCard className="w-3 h-3" /> #{chkNum}
                                         </span>
                                       )}
                                       {isReturn && (

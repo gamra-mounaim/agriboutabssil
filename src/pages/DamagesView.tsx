@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import { api } from '../services/apiService';
 import { generateDamagesReportPDF } from '../services/invoiceService';
-import { useAuthStore } from '../store/useStore';
+import { useAuthStore, useStore } from '../store/useStore';
 import { translations } from '../translations';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
@@ -96,6 +96,7 @@ export default function DamagesView() {
     try {
       await api.deleteDamage(id);
       await fetchData(false);
+      await useStore.getState().fetchData();
     } catch (e: any) {
       setError(e?.message || 'Failed to delete');
     } finally {
@@ -108,22 +109,21 @@ export default function DamagesView() {
     fetchData(false);
   };
 
-  // ---- Filtering helpers ----
-  const now = new Date();
-  const thisMonthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-  const lastMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-  const lastMonthEnd   = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59);
-
+  // ---- Filtering helpers (half-open calendar month boundaries inside useMemo) ----
   const filtered = useMemo(() => {
     let rows = records;
 
-    // Date filter
     if (filter !== 'all') {
+      const now = new Date();
+      const thisMonthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+      const nextMonthStart = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+      const lastMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+
       rows = rows.filter(r => {
         const d = new Date(r.timestamp || r.date || '');
         if (isNaN(d.getTime())) return false;
-        if (filter === 'month')  return d >= thisMonthStart;
-        if (filter === 'last')   return d >= lastMonthStart && d <= lastMonthEnd;
+        if (filter === 'month') return d >= thisMonthStart && d < nextMonthStart;
+        if (filter === 'last') return d >= lastMonthStart && d < thisMonthStart;
         return true;
       });
     }
@@ -143,8 +143,8 @@ export default function DamagesView() {
 
   const totalLoss = useMemo(() =>
     filtered.reduce((acc, r) => {
-      const qty  = r.quantity ?? r.qty ?? 0;
-      const cost = r.costPrice ?? r.cost_price ?? 0;
+      const qty  = Number(r.quantity ?? r.qty ?? 0);
+      const cost = Number(r.costPrice ?? r.cost_price ?? 0);
       return acc + qty * cost;
     }, 0),
   [filtered]);
@@ -246,7 +246,7 @@ export default function DamagesView() {
               {isRtl ? 'إجمالي الكميات' : language === 'fr' ? 'Qté Totale Perdue' : 'Total Qty Lost'}
             </p>
             <p className="text-2xl font-black text-text-main">
-              {formatNumber(filtered.reduce((a, r) => a + (r.quantity ?? r.qty ?? 0), 0))}
+              {formatNumber(filtered.reduce((a, r) => a + Number(r.quantity ?? r.qty ?? 0), 0))}
             </p>
           </div>
         </motion.div>

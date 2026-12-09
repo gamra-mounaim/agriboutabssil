@@ -70,12 +70,20 @@ export default function CheckListView() {
   const [tempAmount, setTempAmount] = useState<string>("");
 
   const handleStatusChange = async (type: string, id: string, newStatus: string) => {
+    const isBouncedTarget = newStatus === 'REJECTED' || newStatus === 'BOUNCED';
+    if (isBouncedTarget) {
+      const msg = language === 'ar'
+        ? "تأكيد: تغيير حالة الشيك إلى مرفوض سيُعيد إضافة المبلغ إلى دين الزبون/المورد. هل تريد المتابعة؟"
+        : "Confirmation : Marquer ce chèque comme rejeté/impayé réintégrera son montant dans la dette du client/fournisseur. Continuer ?";
+      if (!window.confirm(msg)) return;
+    }
     try {
       setUpdatingId(id);
       await api.updateCheckStatus(type, id, newStatus);
       await fetchData();
-    } catch (e) {
+    } catch (e: any) {
       console.error(e);
+      useStore.getState().setMessage({ text: e?.message || "Erreur lors de la mise à jour du statut", type: 'error' });
     } finally {
       setUpdatingId(null);
     }
@@ -86,20 +94,38 @@ export default function CheckListView() {
     try {
       await api.updateCheckDate(type, id, newDate);
       await fetchData();
-    } catch (e) {
+    } catch (e: any) {
       console.error(e);
+      useStore.getState().setMessage({ text: e?.message || "Erreur lors de la mise à jour de la date", type: 'error' });
     } finally {
       setUpdatingId(null);
     }
   };
 
   const handleAmountChange = async (type: string, id: string, newAmount: number) => {
+    if (!Number.isFinite(newAmount) || newAmount < 0) {
+      useStore.getState().setMessage({ text: "Montant invalide", type: 'error' });
+      return;
+    }
+    const existing = checks.find(c => c.id === id);
+    const st = String((existing as any)?.checkStatus || 'PENDING').toUpperCase();
+    if (st !== 'PENDING' && st !== 'EN_ATTENTE') {
+      useStore.getState().setMessage({ text: "Impossible de modifier un chèque déjà encaissé ou rejeté.", type: 'error' });
+      return;
+    }
+    if (existing && Math.abs(Number(existing.total) - newAmount) < 0.005) return;
+    const confirmMsg = language === 'ar'
+      ? `تأكيد تعديل مبلغ الشيك إلى ${formatNumber(newAmount)} DH؟ سيتم تعديل الدين تلقائياً.`
+      : `Confirmer la modification du montant du chèque à ${formatNumber(newAmount)} DH ? La dette associée sera ajustée automatiquement.`;
+    if (!window.confirm(confirmMsg)) return;
+
     setUpdatingId(id);
     try {
       await api.updateCheckAmount(type, id, newAmount);
       await fetchData();
-    } catch (e) {
+    } catch (e: any) {
       console.error(e);
+      useStore.getState().setMessage({ text: e?.message || "Erreur lors de la modification du montant", type: 'error' });
     } finally {
       setUpdatingId(null);
     }
@@ -118,16 +144,26 @@ export default function CheckListView() {
     sevenDaysFromNow.setDate(today.getDate() + 7);
 
     return checks.filter((c) => {
-      if ((c as any).checkStatus && (c as any).checkStatus !== "PENDING") return false;
+      if (checkTypeFilter !== "all" && c.partyRole !== checkTypeFilter) return false;
+      const st = String((c as any).checkStatus || "PENDING").toUpperCase();
+      if (st !== "PENDING" && st !== "EN_ATTENTE") return false;
       if (!(c as any).checkDueDate) return false;
       const dueDate = new Date((c as any).checkDueDate);
+      if (isNaN(dueDate.getTime())) return false;
       dueDate.setHours(0, 0, 0, 0);
       return dueDate <= sevenDaysFromNow;
     });
-  }, [checks]);
+  }, [checks, checkTypeFilter]);
+
+  // Signed net or role-aware totals (customer checks = +, supplier checks = - when viewing 'all')
+  const signedAmount = (c: any) => {
+    const val = Number(c.total || 0);
+    if (checkTypeFilter === "all" && c.partyRole === "supplier") return -val;
+    return val;
+  };
 
   const urgentTotal = useMemo(() => {
-    return checksDueSoon.reduce((acc, c) => acc + (c.total || 0), 0);
+    return checksDueSoon.reduce((acc, c) => acc + Number(c.total || 0), 0);
   }, [checksDueSoon]);
 
   const filteredChecks = useMemo(() => {
@@ -139,9 +175,11 @@ export default function CheckListView() {
     return checks
       .filter((c) => {
         if (showOnlyUrgent) {
-          if ((c as any).checkStatus && (c as any).checkStatus !== "PENDING") return false;
+          const st = String((c as any).checkStatus || "PENDING").toUpperCase();
+          if (st !== "PENDING" && st !== "EN_ATTENTE") return false;
           if (!(c as any).checkDueDate) return false;
           const dueDate = new Date((c as any).checkDueDate);
+          if (isNaN(dueDate.getTime())) return false;
           dueDate.setHours(0, 0, 0, 0);
           if (dueDate > sevenDaysFromNow) return false;
         }
@@ -155,8 +193,8 @@ export default function CheckListView() {
         return matchesSearch && matchesType;
       })
       .sort((a, b) => {
-        const isAPending = (a as any).checkStatus === "PENDING" || !(a as any).checkStatus;
-        const isBPending = (b as any).checkStatus === "PENDING" || !(b as any).checkStatus;
+        const isAPending = ["PENDING", "EN_ATTENTE", ""].includes(String((a as any).checkStatus || "").toUpperCase());
+        const isBPending = ["PENDING", "EN_ATTENTE", ""].includes(String((b as any).checkStatus || "").toUpperCase());
         if (isAPending && !isBPending) return -1;
         if (!isAPending && isBPending) return 1;
         return 0;
@@ -164,21 +202,26 @@ export default function CheckListView() {
   }, [checks, searchTerm, checkTypeFilter, showOnlyUrgent]);
 
   const pendingChecks = useMemo(
-    () => filteredChecks.filter((c) => (c as any).checkStatus === "PENDING" || !(c as any).checkStatus),
+    () => filteredChecks.filter((c) => ["PENDING", "EN_ATTENTE", ""].includes(String((c as any).checkStatus || "").toUpperCase())),
     [filteredChecks]
   );
   const pendingTotal = useMemo(
-    () => pendingChecks.reduce((acc, c) => acc + c.total, 0),
-    [pendingChecks]
+    () => pendingChecks.reduce((acc, c) => acc + signedAmount(c), 0),
+    [pendingChecks, checkTypeFilter]
   );
 
   const cashedChecks = useMemo(
-    () => filteredChecks.filter((c) => (c as any).checkStatus === "CASHED"),
+    () => filteredChecks.filter((c) => String((c as any).checkStatus || "").toUpperCase() === "CASHED"),
     [filteredChecks]
   );
   const cashedTotal = useMemo(
-    () => cashedChecks.reduce((acc, c) => acc + c.total, 0),
-    [cashedChecks]
+    () => cashedChecks.reduce((acc, c) => acc + signedAmount(c), 0),
+    [cashedChecks, checkTypeFilter]
+  );
+
+  const rejectedChecks = useMemo(
+    () => filteredChecks.filter((c) => ["REJECTED", "BOUNCED"].includes(String((c as any).checkStatus || "").toUpperCase())),
+    [filteredChecks]
   );
 
   const customerChecksCount = useMemo(
@@ -189,6 +232,13 @@ export default function CheckListView() {
     () => checks.filter((c) => c.partyRole === "supplier").length,
     [checks]
   );
+
+  // Neutralize CSV formula injection (=, +, -, @, tab, CR) and export via Blob (no encodeURI truncation!)
+  const csvSafeCell = (val: unknown) => {
+    const str = String(val ?? "");
+    const neutralized = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+    return `"${neutralized.replace(/"/g, '""')}"`;
+  };
 
   const exportChecksCSV = () => {
     const headers =
@@ -201,24 +251,27 @@ export default function CheckListView() {
       const owner = c.checkOwner?.includes("|") ? c.checkOwner.split("|")[1].trim() : c.checkOwner || "-";
       const dueDate = (c as any).checkDueDate ? new Date((c as any).checkDueDate).toLocaleDateString("fr-FR") : "-";
       return [
-        `"${c.checkNumber || ""}"`,
-        `"${bank}"`,
-        `"${owner}"`,
-        `"${c.partyName || ""}"`,
-        `"${c.partyRole || ""}"`,
-        c.total,
-        `"${dueDate}"`,
-        `"${(c as any).checkStatus || "PENDING"}"`
+        csvSafeCell(c.checkNumber || ""),
+        csvSafeCell(bank),
+        csvSafeCell(owner),
+        csvSafeCell(c.partyName || ""),
+        csvSafeCell(c.partyRole || ""),
+        Number(c.total || 0).toFixed(2),
+        csvSafeCell(dueDate),
+        csvSafeCell((c as any).checkStatus || "PENDING")
       ];
     });
 
-    const csvContent = "data:text/csv;charset=utf-8,\uFEFF" + [headers.join(";"), ...rows.map((e) => e.join(";"))].join("\n");
+    const csvText = "\uFEFF" + [headers.join(";"), ...rows.map((e) => e.join(";"))].join("\n");
+    const blob = new Blob([csvText], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
-    link.href = encodeURI(csvContent);
+    link.href = url;
     link.download = `bordereau_cheques_${new Date().toISOString().split("T")[0]}.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   return (
@@ -350,7 +403,7 @@ export default function CheckListView() {
             <span className="text-[10px] font-black text-text-secondary">{t.currency}</span>
           </div>
           <div className="mt-1 text-[10px] text-text-secondary font-medium">
-            {filteredChecks.length} effets répertoriés
+            {pendingChecks.length + cashedChecks.length} actifs{rejectedChecks.length > 0 ? ` • ${rejectedChecks.length} rejeté(s)` : ''}
           </div>
         </div>
       </div>

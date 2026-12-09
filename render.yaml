@@ -7,6 +7,8 @@ services:
     envVars:
       - key: DATABASE_URL
         sync: false
+      - key: APP_URL
+        sync: false
       - key: JWT_SECRET
         generateValue: true
       - key: ENCRYPTION_KEY

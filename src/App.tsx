@@ -145,8 +145,7 @@ export default function App() {
   const isGamraSuperAdmin = (u?: any, prof?: any) => {
     const uname = (prof?.username || u?.username || '').toLowerCase();
     const uid = (prof?.id || u?.id || '').toLowerCase();
-    const name = (prof?.displayName || prof?.name || u?.name || '').toLowerCase();
-    return uname === 'gamra' || uid === 'admin' || name.includes('gamra');
+    return uname === 'gamra' || uid === 'admin';
   };
 
   const isSuper = isGamraSuperAdmin(user, profile) || profile?.role === 'admin' || user?.role === 'admin';
@@ -177,19 +176,18 @@ export default function App() {
     deleteProducts: true,
     reports: true
   };
-  const defaultStaffPerms = { stock: true, customers: false, history: false, profits: false, viewCostPrice: false, editStock: false, supplierDebt: false, financials: false, financialsSales: false, financialsDebts: false, financialsProfits: false, financialsInventory: false, viewSupplierDebtAmount: false, financialsRestricted: false, financialsPaymentMethods: false, financialsTopProducts: false, financialsTopDebtors: false, manageInvoices: false };
+  const defaultStaffPerms = { stock: true, customers: false, history: false, profits: false, viewCostPrice: false, editStock: false, supplierDebt: false, financials: false, financialsSales: false, financialsDebts: false, financialsProfits: false, financialsInventory: false, viewSupplierDebtAmount: false, financialsRestricted: false, financialsPaymentMethods: false, financialsTopProducts: false, financialsTopDebtors: false, manageInvoices: false, cancelInvoices: false, damages: false };
 
   const userPermissions = isSuper
-    ? { ...defaultAdminPerms, ...(profile?.permissions || {}) }
-    : (profile?.permissions 
+    ? { ...defaultAdminPerms, ...(profile?.permissions || user?.permissions || {}) }
+    : ((profile?.permissions || user?.permissions)
         ? { 
-            ...(profile?.role === 'manager' ? defaultAdminPerms : defaultStaffPerms), 
-            ...profile.permissions 
+            ...(profile?.role === 'manager' || user?.role === 'manager' ? defaultAdminPerms : defaultStaffPerms), 
+            ...(profile?.permissions || user?.permissions)
           }
-        : (profile?.role === 'manager' ? defaultAdminPerms : defaultStaffPerms));
+        : (profile?.role === 'manager' || user?.role === 'manager' ? defaultAdminPerms : defaultStaffPerms));
 
   const canAccess = (targetView: View) => {
-    // Gamra admin has full access to absolutely everything without exception!
     if (isSuper) return true;
 
     if (targetView === 'settings' || targetView === 'users') {
@@ -197,14 +195,14 @@ export default function App() {
     }
 
     if (targetView === 'pos') return true;
-    if (targetView === 'checks' && userPermissions.customers) return true;
+    if (targetView === 'checks' && (userPermissions.customers || userPermissions.financials)) return true;
     if (targetView === 'financials' && (userPermissions.financials || userPermissions.financialsRestricted)) return true;
     if (targetView === 'inventory' && userPermissions.stock) return true;
     if (targetView === 'customers' && userPermissions.customers) return true;
     if (targetView === 'suppliers' && userPermissions.supplierDebt) return true;
     if (targetView === 'history' && userPermissions.history) return true;
     if (targetView === 'invoices' && userPermissions.manageInvoices) return true;
-    if (targetView === 'damages') return true;
+    if (targetView === 'damages' && (userPermissions.damages || userPermissions.editStock || userPermissions.stock)) return true;
     
     return false;
   };
@@ -284,6 +282,7 @@ export default function App() {
 
   useEffect(() => {
     const handleAuthMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
       if (event.data?.type === 'GOOGLE_AUTH_SUCCESS') {
         setIsDriveConnected(true);
         setMessage({ text: t.googleDriveConnected, type: 'success' });
@@ -298,17 +297,21 @@ export default function App() {
       const res = await api.getGoogleDriveStatus();
       if (res.connected) setIsDriveConnected(true);
     } catch (e) {
-      console.error("Drive status check failed:", e);
+      // Non-admin users receive 403; ignore silently
     }
   }, []);
 
   useEffect(() => {
-    if (user) checkDriveStatus();
-  }, [user, checkDriveStatus]);
+    if (user && isSuper) checkDriveStatus();
+  }, [user, isSuper, checkDriveStatus]);
 
   const handleGoogleConnect = async () => {
     try {
       const { url } = await api.getGoogleAuthUrl();
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'https:' || parsed.hostname !== 'accounts.google.com') {
+        throw new Error('Untrusted OAuth redirect URL');
+      }
       const width = 600;
       const height = 700;
       const left = window.screenX + (window.innerWidth - width) / 2;
@@ -360,36 +363,40 @@ export default function App() {
         const stored = localStorage.getItem('pos_user');
         if (stored && stored !== 'undefined') {
           const u = JSON.parse(stored);
-          if (u && u.id) {
-            if (u.username?.toLowerCase() === 'gamra' || u.id === 'admin') {
-              u.role = 'admin';
-              localStorage.setItem('pos_user', JSON.stringify(u));
-            }
+          if (u && u.id && u.token) {
             try {
               const verification = await api.verifySession(u.id, u.sessionVersion || u.session_version);
-              if (verification && verification.status === 'invalid') {
+              if (!verification || verification.status !== 'valid') {
                 localStorage.removeItem('pos_user');
                 authLogout();
               } else {
-                setUser(u);
-                setCurrentUserRole((isGamraSuperAdmin(u, null) || u.role === 'admin') ? 'admin' : (u.role || 'staff'));
-                setAuth(u, u.token || '');
+                // Hydrate authoritative role & permissions from server verification response
+                const verifiedUser = {
+                  ...u,
+                  ...(verification.user || {}),
+                  token: u.token,
+                };
+                localStorage.setItem('pos_user', JSON.stringify(verifiedUser));
+                setUser(verifiedUser);
+                setCurrentUserRole(verifiedUser.role || 'staff');
+                setAuth(verifiedUser, u.token);
                 setProfileReady(true);
               }
             } catch (verifErr) {
-              console.warn("Session verification unreachable, keeping offline session:", verifErr);
-              setUser(u);
-              setCurrentUserRole(u.role || 'staff');
-              setAuth(u, u.token || '');
-              setProfileReady(true);
+              // Fail closed: require fresh verification rather than trusting unverified localStorage
+              console.warn("Session verification failed, forcing re-login:", verifErr);
+              localStorage.removeItem('pos_user');
+              authLogout();
             }
           } else {
             localStorage.removeItem('pos_user');
+            authLogout();
           }
         }
       } catch (e) {
         console.error("Auto-login failed:", e);
         localStorage.removeItem('pos_user');
+        authLogout();
       }
       setLoading(false);
     };
@@ -546,8 +553,8 @@ export default function App() {
       return;
     }
 
-    if (newPassword.length < 4) {
-      setPasswordError(language === 'ar' ? 'يجب أن تتكون كلمة المرور من 4 أحرف على الأقل' : language === 'fr' ? 'Le mot de passe doit comporter au moins 4 caractères' : 'Password must be at least 4 characters');
+    if (newPassword.trim().length < 6) {
+      setPasswordError(language === 'ar' ? 'يجب أن تتكون كلمة المرور من 6 أحرف على الأقل' : language === 'fr' ? 'Le mot de passe doit comporter au moins 6 caractères' : 'Password must be at least 6 characters');
       return;
     }
 
@@ -844,7 +851,10 @@ export default function App() {
                   iconBgClass="bg-purple-50 dark:bg-purple-950/40 border border-purple-200/60 dark:border-purple-800/50 text-purple-600 dark:text-purple-400"
                   badge={
                     <span className="px-1.5 py-0.5 rounded-md bg-purple-100 dark:bg-purple-950/60 text-[9px] font-black text-purple-800 dark:text-purple-300 border border-purple-300 dark:border-purple-800">
-                      {checks.filter(c => c.status === 'EN_ATTENTE' || c.status === 'PENDING').length || 4} coffre
+                      {checks.filter(c => {
+                        const st = String(c.checkStatus || c.status || 'PENDING').toUpperCase();
+                        return st === 'PENDING' || st === 'EN_ATTENTE';
+                      }).length} coffre
                     </span>
                   }
                 />
@@ -956,13 +966,13 @@ export default function App() {
             <div className="flex items-center gap-2.5 overflow-hidden">
               <div className="relative shrink-0">
                 <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-emerald-600 to-teal-500 text-white font-black flex items-center justify-center shadow-md shadow-emerald-600/30 text-sm">
-                  {(profile?.name || user?.name || 'Mounaim')?.[0]?.toUpperCase() || 'M'}
+                  {(profile?.username || user?.username || profile?.name || user?.name || 'U')?.[0]?.toUpperCase() || 'U'}
                 </div>
                 <span className="absolute -bottom-0.5 -right-0.5 w-3 h-3 bg-emerald-500 border-2 border-white dark:border-slate-800 rounded-full"></span>
               </div>
               <div className="text-start hidden md:block truncate">
                 <div className="text-xs font-black text-slate-900 dark:text-white leading-tight truncate">
-                  {profile?.name || user?.name || 'Mounaim Gamra'}
+                  {profile?.username || user?.username || profile?.name || user?.name || 'Utilisateur'}
                 </div>
                 <div className="text-[10px] text-emerald-600 dark:text-emerald-400 font-bold leading-tight">
                   {isSuper ? (language === 'ar' ? 'مدير عام (Gamra Admin)' : 'Administrateur Principal') : (profile?.role === 'admin' ? (language === 'ar' ? 'مدير عام' : 'Administrateur') : (language === 'ar' ? 'مستخدم' : 'Utilisateur'))}

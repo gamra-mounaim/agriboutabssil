@@ -193,38 +193,56 @@ export default function StaffManagement({
     }
     const targetUser = users.find(u => u.id === userId);
     if (!targetUser) return;
+    if (targetUser.id === 'admin' || targetUser.username?.toLowerCase() === 'gamra') {
+      setMessage({ text: language === 'ar' ? "لا يمكن تعديل رتبة المدير الرئيسي." : "Impossible de modifier le rôle de l'administrateur principal.", type: 'error' });
+      return;
+    }
 
     let nextRole: 'admin' | 'staff' | 'manager' = 'staff';
     if (currentRole === 'staff') nextRole = 'manager';
     else if (currentRole === 'manager') nextRole = 'admin';
     else nextRole = 'staff';
 
+    const confirmMsg = language === 'ar'
+      ? `هل تريد تغيير رتبة "${targetUser.username || targetUser.email}" إلى ${nextRole.toUpperCase()}؟`
+      : `Confirmer le changement de rôle de "${targetUser.username || targetUser.email}" vers ${nextRole.toUpperCase()} ?`;
+    if (!window.confirm(confirmMsg)) return;
+
     try {
+      // Always send BOTH role and permissions so neither field is wiped on the backend
       await api.updateUser(userId, {
-        role: nextRole
+        role: nextRole,
+        permissions: targetUser.permissions || {}
       });
       setMessage({ text: language === 'ar' ? "تم تحديث الرتبة." : language === 'fr' ? "Rôle mis à jour." : "User role updated.", type: 'success' });
       onRefresh();
     } catch (err: any) {
       console.error(err);
-      setMessage({ text: language === 'ar' ? "فشل التحديث." : language === 'fr' ? "Échec de la mise à jour." : "Update failed.", type: 'error' });
+      setMessage({ text: err?.message || (language === 'ar' ? "فشل التحديث." : language === 'fr' ? "Échec de la mise à jour." : "Update failed."), type: 'error' });
     }
   };
 
   const togglePermission = async (userId: string, permission: 'stock' | 'customers' | 'history' | 'profits' | 'viewCostPrice' | 'editStock' | 'supplierDebt' | 'financials' | 'financialsSales' | 'financialsDebts' | 'financialsProfits' | 'financialsInventory' | 'viewSupplierDebtAmount' | 'financialsRestricted' | 'financialsPaymentMethods' | 'financialsTopProducts' | 'financialsTopDebtors' | 'manageInvoices' | 'cancelInvoices') => {
     const targetUser = users.find(u => u.id === userId);
     if (!targetUser) return;
-    
-    const currentPerms = targetUser.permissions || {};
+
+    const defaultAdminPerms: Record<string, boolean> = { manageInvoices: true, cancelInvoices: true, stock: true, customers: true, history: true, profits: true, viewCostPrice: true, editStock: true, supplierDebt: true, financials: true, financialsSales: true, financialsDebts: true, financialsProfits: true, financialsInventory: true, viewSupplierDebtAmount: true, financialsRestricted: true, financialsPaymentMethods: true, financialsTopProducts: true, financialsTopDebtors: true };
+    const defaultStaffPerms: Record<string, boolean> = { manageInvoices: false, cancelInvoices: false, stock: true, customers: false, history: false, profits: false, viewCostPrice: false, editStock: false, supplierDebt: false, financials: false, financialsSales: false, financialsDebts: false, financialsProfits: false, financialsInventory: false, viewSupplierDebtAmount: false, financialsRestricted: false, financialsPaymentMethods: false, financialsTopProducts: false, financialsTopDebtors: false };
+    const basePerms = (targetUser.role === 'admin' || targetUser.role === 'manager') ? defaultAdminPerms : defaultStaffPerms;
+    const resolvedPerms = { ...basePerms, ...(targetUser.permissions || {}) };
+    const nextValue = !resolvedPerms[permission];
+
     try {
+      // Always include targetUser.role so toggling a permission never wipes role to NULL
       await api.updateUser(userId, {
-        permissions: { ...currentPerms, [permission]: !currentPerms[permission] }
+        role: targetUser.role || 'staff',
+        permissions: { ...resolvedPerms, [permission]: nextValue }
       });
       setMessage({ text: language === 'ar' ? "تم تحديث الصلاحيات بنجاح." : language === 'fr' ? "Permissions mises à jour avec succès." : "Permissions updated successfully.", type: 'success' });
       onRefresh();
     } catch (err: any) {
       console.error(err);
-      setMessage({ text: language === 'ar' ? "فشل التحديث." : language === 'fr' ? "Échec de la mise à jour." : "Update failed.", type: 'error' });
+      setMessage({ text: err?.message || (language === 'ar' ? "فشل التحديث." : language === 'fr' ? "Échec de la mise à jour." : "Update failed."), type: 'error' });
     }
   };
 
@@ -444,8 +462,8 @@ export default function StaffManagement({
           <tbody>
             {(users || []).map(u => {
               const getIsPermActive = (permission: string) => {
-                const defaultAdminPerms: any = { cancelInvoices: true, stock: true, customers: true, history: true, profits: true, viewCostPrice: true, editStock: true, supplierDebt: true, financials: true, financialsSales: true, financialsDebts: true, financialsProfits: true, financialsInventory: true, viewSupplierDebtAmount: true, financialsRestricted: true, financialsPaymentMethods: true, financialsTopProducts: true, financialsTopDebtors: true };
-                const defaultStaffPerms: any = { cancelInvoices: false, stock: true, customers: false, history: false, profits: false, viewCostPrice: false, editStock: false, supplierDebt: false, financials: false, financialsSales: false, financialsDebts: false, financialsProfits: false, financialsInventory: false, viewSupplierDebtAmount: false, financialsRestricted: false, financialsPaymentMethods: false, financialsTopProducts: false, financialsTopDebtors: false };
+                const defaultAdminPerms: any = { manageInvoices: true, cancelInvoices: true, stock: true, customers: true, history: true, profits: true, viewCostPrice: true, editStock: true, supplierDebt: true, financials: true, financialsSales: true, financialsDebts: true, financialsProfits: true, financialsInventory: true, viewSupplierDebtAmount: true, financialsRestricted: true, financialsPaymentMethods: true, financialsTopProducts: true, financialsTopDebtors: true };
+                const defaultStaffPerms: any = { manageInvoices: false, cancelInvoices: false, stock: true, customers: false, history: false, profits: false, viewCostPrice: false, editStock: false, supplierDebt: false, financials: false, financialsSales: false, financialsDebts: false, financialsProfits: false, financialsInventory: false, viewSupplierDebtAmount: false, financialsRestricted: false, financialsPaymentMethods: false, financialsTopProducts: false, financialsTopDebtors: false };
                 
                 if (u.permissions && u.permissions[permission] !== undefined) {
                   return u.permissions[permission];

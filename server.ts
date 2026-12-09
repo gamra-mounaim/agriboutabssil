@@ -9,26 +9,67 @@ import twilio from "twilio";
 import db, { initDb } from "./src/server/database";
 import { v4 as uuidv4 } from 'uuid';
 import crypto from "node:crypto";
+import { promisify } from "node:util";
 import { google } from "googleapis";
+import { GoogleGenAI, Type } from "@google/genai";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
 import jwt from "jsonwebtoken";
 import { z } from "zod";
 import * as schemas from "./src/server/schemas";
 
-const JWT_SECRET = process.env.JWT_SECRET || 'gamra-super-secret-jwt-key-2024';
-if (!process.env.JWT_SECRET && process.env.NODE_ENV === 'production') {
-  console.warn("WARNING: JWT_SECRET environment variable is not set in production!");
-}
+const scryptAsync = promisify(crypto.scrypt);
+const isProduction = process.env.NODE_ENV === 'production';
 
-const hashPassword = (password: string) => {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derivedKey = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `scrypt$${salt}$${derivedKey}`;
+const round2 = (val: number): number => Math.round((Number(val || 0) + Number.EPSILON) * 100) / 100;
+const round3 = (val: number): number => Math.round((Number(val || 0) + Number.EPSILON) * 1000) / 1000;
+
+const resolveJwtSecret = (): string => {
+  const envSecret = process.env.JWT_SECRET?.trim();
+  if (envSecret && envSecret.length >= 16) return envSecret;
+  if (isProduction) {
+    throw new Error("FATAL: JWT_SECRET environment variable must be set (min 16 chars) in production.");
+  }
+  console.warn("WARNING: JWT_SECRET not set in development. Using ephemeral dev fallback.");
+  return 'dev-only-jwt-secret-change-in-production-agri-boutabssil';
 };
 
-const verifyPassword = (rawPassword: string, storedHash: string): { valid: boolean; needsUpgrade: boolean } => {
-  if (!storedHash || !rawPassword) return { valid: false, needsUpgrade: false };
+const JWT_SECRET = resolveJwtSecret();
+
+// Normalize any ENCRYPTION_KEY format (64-char hex OR Render generated base64/alphanumeric string) to 32-byte Buffer
+const resolveEncryptionKeyBuffer = (): Buffer => {
+  const raw = process.env.ENCRYPTION_KEY?.trim();
+  if (raw) {
+    if (/^[0-9a-f]{64}$/i.test(raw)) {
+      return Buffer.from(raw, 'hex');
+    }
+    return crypto.createHash('sha256').update(raw).digest();
+  }
+  if (isProduction) {
+    throw new Error("FATAL: ENCRYPTION_KEY environment variable must be set in production.");
+  }
+  console.warn("WARNING: ENCRYPTION_KEY not set in development. Using dev-only fallback.");
+  return crypto.createHash('sha256').update('dev-only-encryption-key-agri-boutabssil').digest();
+};
+
+const ENCRYPTION_KEY_BUF = resolveEncryptionKeyBuffer();
+
+// Precomputed dummy scrypt hash to prevent timing-based username enumeration
+const DUMMY_SCRYPT_SALT = '00112233445566778899aabbccddeeff';
+const DUMMY_SCRYPT_HASH = crypto.scryptSync('dummy-timing-equalizer-password', DUMMY_SCRYPT_SALT, 64);
+
+const hashPassword = async (password: string): Promise<string> => {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derivedKey = (await scryptAsync(password, salt, 64)) as Buffer;
+  return `scrypt$${salt}$${derivedKey.toString('hex')}`;
+};
+
+// Supports both scrypt$ and legacy SHA-256 hashes (auto-upgraded on login) so existing accounts keep working untouched
+const verifyPassword = async (rawPassword: string, storedHash: string): Promise<{ valid: boolean; needsUpgrade: boolean }> => {
+  if (!storedHash || !rawPassword) {
+    await scryptAsync(rawPassword || 'x', DUMMY_SCRYPT_SALT, 64);
+    return { valid: false, needsUpgrade: false };
+  }
   const trimmed = rawPassword.trim();
 
   if (storedHash.startsWith('scrypt$')) {
@@ -36,7 +77,7 @@ const verifyPassword = (rawPassword: string, storedHash: string): { valid: boole
     if (parts.length !== 3) return { valid: false, needsUpgrade: false };
     const [, salt, keyHex] = parts;
     try {
-      const derivedKey = crypto.scryptSync(trimmed, salt, 64);
+      const derivedKey = (await scryptAsync(trimmed, salt, 64)) as Buffer;
       const keyBuf = Buffer.from(keyHex, 'hex');
       if (derivedKey.length !== keyBuf.length) return { valid: false, needsUpgrade: false };
       return { valid: crypto.timingSafeEqual(derivedKey, keyBuf), needsUpgrade: false };
@@ -45,7 +86,7 @@ const verifyPassword = (rawPassword: string, storedHash: string): { valid: boole
     }
   }
 
-  // Legacy SHA-256 support (auto-upgraded on login)
+  // Legacy SHA-256 support (auto-upgraded to scrypt on successful login without changing the user's password)
   const legacySha256 = crypto.createHash('sha256').update(trimmed).digest('hex');
   if (storedHash.length === 64 && /^[0-9a-f]+$/i.test(storedHash)) {
     try {
@@ -61,6 +102,7 @@ const verifyPassword = (rawPassword: string, storedHash: string): { valid: boole
 };
 
 const recentTransactionRequests = new Map<string, number>();
+const MAX_DEDUP_CACHE_SIZE = 2000;
 
 function isDuplicateTransactionRequest(key: string, cooldownMs = 5000): boolean {
   const now = Date.now();
@@ -73,55 +115,98 @@ function isDuplicateTransactionRequest(key: string, cooldownMs = 5000): boolean 
     for (const [k, time] of recentTransactionRequests.entries()) {
       if (now - time > 30000) recentTransactionRequests.delete(k);
     }
+    // Hard cap to prevent memory exhaustion under burst traffic
+    while (recentTransactionRequests.size > MAX_DEDUP_CACHE_SIZE) {
+      const oldestKey = recentTransactionRequests.keys().next().value;
+      if (oldestKey !== undefined) recentTransactionRequests.delete(oldestKey);
+      else break;
+    }
   }
   return false;
 }
 
-// Initialize SQLite database
-// initDb is now called inside startServer for better error handling
+// Single-use cryptographic OAuth state store (CSRF protection for Google Drive OAuth)
+const pendingOAuthStates = new Map<string, { userId: string; expiresAt: number }>();
+
+const safeErrorMessage = (err: any, fallback = "Erreur interne du serveur"): string => {
+  if (!isProduction && err?.message) return String(err.message);
+  return fallback;
+};
+
+// Recompute and sync a product's Weighted Average Cost (WAC) from active FIFO lots
+const syncProductWac = async (productId: string) => {
+  const row = await db.prepare(`
+    SELECT
+      COALESCE(SUM(qty), 0) AS total_qty,
+      COALESCE(SUM(qty * cost_price), 0) AS total_cost
+    FROM product_lots
+    WHERE product_id = ? AND qty > 0
+  `).get(productId) as any;
+  const totalQty = Number(row?.total_qty || 0);
+  if (totalQty > 0) {
+    const wac = round2(Number(row.total_cost || 0) / totalQty);
+    await db.prepare('UPDATE products SET cost_price = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(wac, productId);
+  }
+};
 
 async function startServer() {
   console.log("Starting server process...");
   const app = express();
-  const PORT = process.env.PORT ? parseInt(process.env.PORT) : 3000;
+  const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 
-  // Listen early to pass Render health check
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Server listening on port ${PORT}`);
-  });
+  // Trust single reverse proxy hop (Render / Nginx) so express-rate-limit tracks real client IPs
+  app.set('trust proxy', 1);
 
-  try {
-    console.log("Initializing DB...");
-    await initDb();
-    console.log("PostgreSQL Database initialized.");
-    
-    // TEMPORARY FIX REMOVED
-
-  } catch (dbError) {
-    console.error("CRITICAL: Database initialization failed:", dbError);
-  }
+  let dbReady = false;
 
   app.use(helmet({
-    contentSecurityPolicy: {
-      directives: {
-        defaultSrc: ["'self'"],
-        scriptSrc: ["'self'", "'unsafe-inline'", "'unsafe-eval'", "https://apis.google.com", "https://www.gstatic.com"],
-        styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
-        fontSrc: ["'self'", "https://fonts.gstatic.com", "data:"],
-        imgSrc: ["'self'", "data:", "https://www.gstatic.com", "https://firebasestorage.googleapis.com"],
-        connectSrc: ["'self'", "https://*.googleapis.com", "https://*.firebaseio.com", "wss://*.firebaseio.com"],
-        frameSrc: ["'self'", "https://*.firebaseapp.com", "https://*.firebaseio.com"],
-      },
-    },
+    contentSecurityPolicy: isProduction
+      ? {
+          directives: {
+            defaultSrc: ["'self'"],
+            scriptSrc: ["'self'", "'unsafe-inline'", "https://apis.google.com", "https://www.gstatic.com"],
+            styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
+            fontSrc: ["'self'", "https://fonts.gstatic.com", "data:"],
+            imgSrc: ["'self'", "data:", "blob:", "https://www.gstatic.com", "https://firebasestorage.googleapis.com"],
+            connectSrc: ["'self'", "https://*.googleapis.com", "https://*.firebaseio.com", "wss://*.firebaseio.com"],
+            frameSrc: ["'self'", "https://*.firebaseapp.com", "https://*.firebaseio.com"],
+          },
+        }
+      : false,
     crossOriginEmbedderPolicy: false,
   }));
+
+  const allowedOrigins = process.env.APP_URL
+    ? process.env.APP_URL.split(',').map((o) => o.trim()).filter(Boolean)
+    : [];
+
   app.use(cors({
-    origin: process.env.APP_URL || true,
+    origin: (origin, callback) => {
+      // Allow same-origin / non-browser requests (no Origin header)
+      if (!origin) return callback(null, true);
+      if (!isProduction) return callback(null, true);
+      if (allowedOrigins.includes(origin)) return callback(null, true);
+      return callback(null, false);
+    },
     methods: ['GET', 'POST', 'PUT', 'DELETE'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Actor-Name', 'X-Actor-Id']
+    allowedHeaders: ['Content-Type', 'Authorization']
   }));
-  app.use('/api/backup/import', express.json({ limit: '50mb' }));
-  app.use(express.json({ limit: '5mb' }));
+
+  // Global rate limit for API routes (protects against floods & heavy stats DoS)
+  const globalApiLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 300,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { status: "error", message: "Trop de requêtes, veuillez réessayer dans une minute." }
+  });
+  app.use('/api', globalApiLimiter);
+
+  // Default 2MB JSON parser; 50MB parser for /api/backup/import is applied AFTER authMiddleware + requireAdmin!
+  app.use((req, res, next) => {
+    if (req.path === '/api/backup/import') return next();
+    return express.json({ limit: '2mb' })(req, res, next);
+  });
 
   const authMiddleware = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
     const authHeader = req.headers.authorization;
@@ -131,9 +216,9 @@ async function startServer() {
     const token = authHeader.split(' ')[1];
     
     try {
-      // Handle legacy tokens gracefully by forcing re-login
-      if (token.includes(':')) {
-         return res.status(401).json({ status: "error", message: "Unauthorized: Legacy token format. Please re-login." });
+      // Reject legacy unsigned tokens
+      if (!token || token.includes(':')) {
+        return res.status(401).json({ status: "error", message: "Unauthorized: Legacy token format. Please re-login." });
       }
 
       const decoded = jwt.verify(token, JWT_SECRET) as any;
@@ -148,7 +233,7 @@ async function startServer() {
         return res.status(401).json({ status: "error", message: "Unauthorized: User not found" });
       }
 
-      if (parseInt(sessionVersion) !== (user.session_version || 1)) {
+      if (parseInt(String(sessionVersion), 10) !== (user.session_version || 1)) {
         return res.status(401).json({ status: "error", message: "Unauthorized: Session expired" });
       }
 
@@ -159,9 +244,8 @@ async function startServer() {
         } catch {}
       }
 
-      const effectiveRole = (user.id === 'admin' || user.username?.toLowerCase() === 'gamra') ? 'admin' : user.role;
+      const effectiveRole = (user.id === 'admin' || user.username?.toLowerCase() === 'gamra') ? 'admin' : (user.role || 'staff');
       const authUser = {
-        ...decoded,
         userId: user.id,
         id: user.id,
         username: user.username,
@@ -171,9 +255,6 @@ async function startServer() {
       };
 
       (req as any).user = authUser;
-      if (req.body && typeof req.body === 'object') {
-        req.body.user = authUser;
-      }
       next();
     } catch (err) {
       res.status(401).json({ status: "error", message: "Unauthorized: Invalid or expired token" });
@@ -181,9 +262,16 @@ async function startServer() {
   };
 
   const isAdminUser = (req: express.Request): boolean => {
-    const u = (req as any).user || req.body?.user;
+    const u = (req as any).user;
     if (!u) return false;
     return u.role === 'admin' || u.userId === 'admin' || u.username?.toLowerCase() === 'gamra';
+  };
+
+  const hasPermission = (req: express.Request, permKey: string): boolean => {
+    if (isAdminUser(req)) return true;
+    const u = (req as any).user;
+    if (!u) return false;
+    return Boolean(u.permissions?.[permKey]);
   };
 
   const requireAdmin = (req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -193,8 +281,19 @@ async function startServer() {
     next();
   };
 
+  const requirePermission = (...permKeys: string[]) => (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (isAdminUser(req)) return next();
+    const u = (req as any).user;
+    if (!u) return res.status(401).json({ status: "error", message: "Unauthorized" });
+    const allowed = permKeys.some((key) => Boolean(u.permissions?.[key]));
+    if (!allowed) {
+      return res.status(403).json({ status: "error", message: "Accès refusé : Permission insuffisante." });
+    }
+    next();
+  };
+
   app.get("/api/health", async (req, res) => {
-    res.json({ status: "ok", timestamp: new Date().toISOString() });
+    res.json({ status: "ok", dbReady, timestamp: new Date().toISOString() });
   });
 
   // Protect all /api routes by default except public auth/health endpoints
@@ -204,10 +303,6 @@ async function startServer() {
       return next();
     }
     return authMiddleware(req, res, next);
-  });
-
-  app.get("/api/test", async (req, res) => {
-    res.json({ status: "ok", message: "API is reachable" });
   });
 
   // Logging middleware
@@ -221,13 +316,9 @@ async function startServer() {
   });
 
   // --- Utilities ---
-  const ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || crypto.createHash('sha256').update('gamra_fallback_secret_key_123').digest('hex');
-  if (!process.env.ENCRYPTION_KEY && process.env.NODE_ENV === 'production') {
-    console.warn("WARNING: ENCRYPTION_KEY environment variable is not set in production!");
-  }
   const encryptToken = (text: string) => {
-    const iv = crypto.randomBytes(16);
-    const cipher = crypto.createCipheriv('aes-256-gcm', Buffer.from(ENCRYPTION_KEY, 'hex'), iv);
+    const iv = crypto.randomBytes(12); // NIST-recommended 96-bit IV for AES-256-GCM
+    const cipher = crypto.createCipheriv('aes-256-gcm', ENCRYPTION_KEY_BUF, iv);
     let encrypted = cipher.update(text, 'utf8', 'hex');
     encrypted += cipher.final('hex');
     const authTag = cipher.getAuthTag().toString('hex');
@@ -235,57 +326,50 @@ async function startServer() {
   };
   
   const decryptToken = (encryptedData: string) => {
+    let data: any;
     try {
-      const data = JSON.parse(encryptedData);
-      if (!data.iv || !data.encrypted || !data.authTag) return encryptedData;
-      const decipher = crypto.createDecipheriv('aes-256-gcm', Buffer.from(ENCRYPTION_KEY, 'hex'), Buffer.from(data.iv, 'hex'));
-      decipher.setAuthTag(Buffer.from(data.authTag, 'hex'));
-      let decrypted = decipher.update(data.encrypted, 'hex', 'utf8');
-      decrypted += decipher.final('utf8');
-      return decrypted;
-    } catch (e) {
+      data = JSON.parse(encryptedData);
+    } catch {
+      throw new Error("Invalid encrypted token payload");
+    }
+    if (!data?.iv || !data?.encrypted || !data?.authTag) {
+      // Legacy plaintext JSON token compatibility
       return encryptedData;
     }
+    const decipher = crypto.createDecipheriv('aes-256-gcm', ENCRYPTION_KEY_BUF, Buffer.from(data.iv, 'hex'));
+    decipher.setAuthTag(Buffer.from(data.authTag, 'hex'));
+    let decrypted = decipher.update(data.encrypted, 'hex', 'utf8');
+    decrypted += decipher.final('utf8');
+    return decrypted;
   };
+
+  // Uses poolPrepare so non-critical audit log errors never abort an active SQL transaction
   const logActivity = async (req: any, type: string, action: string, details: string, fallbackActorId: string = 'system', fallbackActorName: string = 'System') => {
     try {
       let actorId = fallbackActorId;
       let actorName = fallbackActorName;
 
-      // 1. Always prefer the verified authenticated user from JWT middleware
+      // Always prefer the verified authenticated user from JWT middleware
       if (req && req.user) {
         actorId = req.user.userId || req.user.id || actorId;
         actorName = req.user.username || actorName;
-      } else if (req && req.headers && req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
-        try {
-          const token = req.headers.authorization.split(' ')[1];
-          if (token && !token.includes(':')) {
-            const decoded = jwt.verify(token, JWT_SECRET) as any;
-            if (decoded && decoded.userId) {
-              actorId = decoded.userId;
-            }
-          }
-        } catch (e) {}
       }
 
-      // 2. Resolve username from database
-      if (actorId && actorId !== 'system') {
+      if (actorId && actorId !== 'system' && (!actorName || actorName === 'System' || actorName === 'Staff')) {
         try {
-          const user = await db.prepare('SELECT id, username FROM users WHERE id = ? OR username = ?').get(actorId, actorId) as any;
+          const user = await db.poolPrepare('SELECT id, username FROM users WHERE id = ? OR username = ?').get(actorId, actorId) as any;
           if (user && user.username) {
             actorName = user.username;
             actorId = user.id || actorId;
-          } else if (!actorName || actorName === 'System' || actorName === 'Staff') {
+          } else {
             actorName = actorId;
           }
-        } catch (e) {
-          if (!actorName || actorName === 'System' || actorName === 'Staff') {
-            actorName = actorId;
-          }
+        } catch {
+          actorName = actorId;
         }
       }
 
-      await db.prepare(`
+      await db.poolPrepare(`
         INSERT INTO activity_log (id, type, action, details, actor_id, actor_name)
         VALUES (?, ?, ?, ?, ?, ?)
       `).run(uuidv4(), type, action, details, actorId, actorName);
@@ -298,19 +382,19 @@ async function startServer() {
     try {
       if (type === 'STOCK') {
         const prodName = message.split(':')[0].trim();
-        const existing = await db.prepare(
+        const existing = await db.poolPrepare(
           "SELECT id FROM notifications WHERE type = 'STOCK' AND is_read = 0 AND (message LIKE ? OR message LIKE ?) LIMIT 1"
         ).get(`${prodName}:%`, `%${prodName}%`) as any;
 
         if (existing) {
-          await db.prepare(
+          await db.poolPrepare(
             "UPDATE notifications SET message = ?, created_at = CURRENT_TIMESTAMP WHERE id = ?"
           ).run(message, existing.id);
           return;
         }
       }
 
-      await db.prepare(`
+      await db.poolPrepare(`
         INSERT INTO notifications (id, type, title, message)
         VALUES (?, ?, ?, ?)
       `).run(uuidv4(), type, title, message);
@@ -323,7 +407,7 @@ async function startServer() {
     if (!productName) return;
     try {
       const cleanName = productName.trim();
-      await db.prepare(
+      await db.poolPrepare(
         "UPDATE notifications SET is_read = 1 WHERE type = 'STOCK' AND is_read = 0 AND (message LIKE ? OR message LIKE ?)"
       ).run(`${cleanName}:%`, `%${cleanName}%`);
     } catch (e) {
@@ -345,8 +429,18 @@ async function startServer() {
 
   const loginLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
-    max: 5,
-    message: { status: "error", message: "Too many login attempts, please try again later." }
+    max: 10,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { status: "error", message: "Trop de tentatives de connexion, veuillez réessayer plus tard." }
+  });
+
+  const authActionLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { status: "error", message: "Trop de requêtes d'authentification, veuillez patienter." }
   });
 
   const validate = (schema: z.ZodSchema) => (req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -361,12 +455,8 @@ async function startServer() {
     }
   };
 
-  app.post("/api/auth/login", loginLimiter, async (req, res) => {
+  app.post("/api/auth/login", loginLimiter, validate(schemas.loginSchema), async (req, res) => {
     const { username, password: rawPassword } = req.body;
-    if (!username || !rawPassword) {
-      return res.status(400).json({ status: "error", message: "Username and password required" });
-    }
-
     const usernameLower = username.trim().toLowerCase();
 
     try {
@@ -382,11 +472,12 @@ async function startServer() {
           }
         }
 
-        const { valid, needsUpgrade } = verifyPassword(rawPassword, user.password);
+        const { valid, needsUpgrade } = await verifyPassword(rawPassword, user.password);
         if (valid) {
           if (needsUpgrade) {
             try {
-              const upgradedHash = hashPassword(rawPassword.trim());
+              // Transparent hash upgrade to scrypt — user's actual password stays 100% identical
+              const upgradedHash = await hashPassword(rawPassword.trim());
               await db.prepare('UPDATE users SET password = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(upgradedHash, user.id);
             } catch (upgradeErr) {
               console.warn("Password hash upgrade skipped:", upgradeErr);
@@ -410,17 +501,21 @@ async function startServer() {
             } 
           });
         }
+      } else {
+        // Equalize response timing when user does not exist
+        const dummy = (await scryptAsync(rawPassword.trim(), DUMMY_SCRYPT_SALT, 64)) as Buffer;
+        crypto.timingSafeEqual(dummy, DUMMY_SCRYPT_HASH);
       }
 
       res.status(401).json({ status: "error", message: "Invalid username or password" });
     } catch (error: any) {
       console.error("Login error:", error);
-      res.status(500).json({ status: "error", message: "Database error: " + error.message });
+      res.status(500).json({ status: "error", message: safeErrorMessage(error, "Erreur lors de la connexion") });
     }
   });
 
-  app.post("/api/auth/verify", async (req, res) => {
-    const { userId, sessionVersion } = req.body;
+  app.post("/api/auth/verify", authActionLimiter, async (req, res) => {
+    const { userId, sessionVersion } = req.body || {};
     if (!userId) {
       return res.status(400).json({ status: "error", message: "User ID required" });
     }
@@ -440,19 +535,36 @@ async function startServer() {
         return res.json({ status: "invalid", message: "Token user mismatch" });
       }
 
-      const user = (await db.prepare('SELECT session_version FROM users WHERE id = $1').get(userId)) as any;
+      const user = (await db.prepare('SELECT id, username, role, permissions, session_version FROM users WHERE id = $1').get(userId)) as any;
       if (!user) {
         return res.json({ status: "invalid", message: "User not found" });
       }
 
       const currentVersion = user.session_version || 1;
-      const clientVersion = sessionVersion !== undefined ? parseInt(sessionVersion) : decoded.sessionVersion;
+      const clientVersion = sessionVersion !== undefined ? parseInt(String(sessionVersion), 10) : decoded.sessionVersion;
 
       if (clientVersion !== undefined && clientVersion !== currentVersion) {
         return res.json({ status: "invalid", message: "Session expired or logged out from another device" });
       }
 
-      return res.json({ status: "valid" });
+      let parsedPerms: any = {};
+      if (user.permissions) {
+        try {
+          parsedPerms = typeof user.permissions === 'string' ? JSON.parse(user.permissions) : user.permissions;
+        } catch {}
+      }
+      const effectiveRole = (user.id === 'admin' || user.username?.toLowerCase() === 'gamra') ? 'admin' : (user.role || 'staff');
+
+      return res.json({
+        status: "valid",
+        user: {
+          id: user.id,
+          username: user.username,
+          role: effectiveRole,
+          permissions: parsedPerms,
+          sessionVersion: currentVersion,
+        }
+      });
     } catch (error: any) {
       return res.json({ status: "invalid", message: "Invalid or expired token" });
     }
@@ -475,17 +587,13 @@ async function startServer() {
       return res.json({ status: "success", message: "All sessions logged out successfully" });
     } catch (error: any) {
       console.error("Logout-all error:", error);
-      res.status(500).json({ status: "error", message: "Database error: " + error.message });
+      res.status(500).json({ status: "error", message: safeErrorMessage(error) });
     }
   });
 
-  app.post("/api/auth/change-password", authMiddleware, async (req, res) => {
+  app.post("/api/auth/change-password", authActionLimiter, authMiddleware, validate(schemas.changePasswordSchema), async (req, res) => {
     const { oldPassword, newPassword } = req.body;
-    const userId = (req as any).user?.userId || req.body.user?.userId;
-
-    if (!oldPassword || !newPassword) {
-      return res.status(400).json({ status: "error", message: "Old and new passwords are required" });
-    }
+    const userId = (req as any).user?.userId;
 
     try {
       const user = (await db.prepare('SELECT password, session_version, username FROM users WHERE id = $1').get(userId)) as any;
@@ -493,12 +601,12 @@ async function startServer() {
         return res.status(404).json({ status: "error", message: "User not found" });
       }
 
-      const { valid } = verifyPassword(oldPassword, user.password);
+      const { valid } = await verifyPassword(oldPassword, user.password);
       if (!valid) {
         return res.status(400).json({ status: "error", message: "Incorrect current password" });
       }
 
-      const hashedNew = hashPassword(newPassword.trim());
+      const hashedNew = await hashPassword(newPassword.trim());
       const newSessionVersion = (user.session_version || 1) + 1;
 
       await db.prepare('UPDATE users SET password = ?, session_version = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
@@ -516,21 +624,17 @@ async function startServer() {
       });
     } catch (error: any) {
       console.error("Change password error:", error);
-      res.status(500).json({ status: "error", message: "Database error: " + error.message });
+      res.status(500).json({ status: "error", message: safeErrorMessage(error) });
     }
   });
 
-
-  app.post("/api/auth/register", authMiddleware, requireAdmin, async (req, res) => {
+  app.post("/api/auth/register", authMiddleware, requireAdmin, validate(schemas.registerSchema), async (req, res) => {
     const { username, password: rawPassword, role, permissions } = req.body;
-    if (!username || !rawPassword) {
-      return res.status(400).json({ status: "error", message: "Username and password are required" });
-    }
     const usernameLower = username.trim().toLowerCase();
-    const hashedPassword = hashPassword(rawPassword.trim());
+    const hashedPassword = await hashPassword(rawPassword.trim());
     
     try {
-      const existing = await db.prepare('SELECT id FROM users WHERE username = ?').get(usernameLower);
+      const existing = await db.prepare('SELECT id FROM users WHERE lower(username) = ?').get(usernameLower);
       if (existing) {
         return res.status(400).json({ status: "error", message: "Username already exists" });
       }
@@ -540,45 +644,80 @@ async function startServer() {
         VALUES (?, ?, ?, ?, ?)
       `).run(usernameLower, usernameLower, hashedPassword, role || 'staff', JSON.stringify(permissions || {}));
       
-      logActivity(req, 'STAFF', 'create', `Nouvel utilisateur créé : ${usernameLower} (${role})`, 'system', 'System');
+      logActivity(req, 'STAFF', 'create', `Nouvel utilisateur créé : ${usernameLower} (${role || 'staff'})`);
       res.json({ status: "success" });
     } catch (error: any) {
-      res.status(500).json({ status: "error", message: error.message });
+      res.status(500).json({ status: "error", message: safeErrorMessage(error) });
     }
   });
 
   // --- Users API ---
   app.get("/api/users", authMiddleware, async (req, res) => {
-    const users = await db.prepare('SELECT id, username, role, permissions, created_at FROM users').all();
-    const formattedUsers = users.map((u: any) => ({
-      ...toCamel(u),
-      permissions: u.permissions ? JSON.parse(u.permissions) : {}
-    }));
-    res.json(formattedUsers);
+    try {
+      if (isAdminUser(req)) {
+        const users = await db.prepare('SELECT id, username, role, permissions, created_at FROM users').all();
+        const formattedUsers = users.map((u: any) => {
+          let perms = {};
+          try { perms = u.permissions ? (typeof u.permissions === 'string' ? JSON.parse(u.permissions) : u.permissions) : {}; } catch {}
+          return { ...toCamel(u), permissions: perms };
+        });
+        return res.json(formattedUsers);
+      }
+      // Non-admin staff only receive minimal display names (never roles/permissions of other accounts)
+      const users = await db.prepare("SELECT id, username FROM users WHERE id != 'admin' AND LOWER(username) != 'gamra'").all();
+      res.json(toCamel(users));
+    } catch (error: any) {
+      res.status(500).json({ status: "error", message: safeErrorMessage(error) });
+    }
   });
 
-  app.put("/api/users/:id", authMiddleware, requireAdmin, async (req, res) => {
+  app.put("/api/users/:id", authMiddleware, requireAdmin, validate(schemas.updateUserSchema), async (req, res) => {
     const { id } = req.params;
     const { role, permissions, password } = req.body;
     try {
-      if (password && password.trim()) {
-        const hashedPassword = hashPassword(password.trim());
+      const existing = await db.prepare('SELECT id, username, role, permissions, session_version FROM users WHERE id = ?').get(id) as any;
+      if (!existing) {
+        return res.status(404).json({ status: "error", message: "Utilisateur introuvable" });
+      }
+
+      const isPrimaryAdmin = existing.id === 'admin' || existing.username?.toLowerCase() === 'gamra';
+      const nextRole = isPrimaryAdmin ? 'admin' : (role !== undefined ? role : (existing.role || 'staff'));
+
+      let existingPerms = {};
+      try {
+        existingPerms = existing.permissions
+          ? (typeof existing.permissions === 'string' ? JSON.parse(existing.permissions) : existing.permissions)
+          : {};
+      } catch {}
+      const nextPerms = permissions !== undefined ? permissions : existingPerms;
+
+      const hasPasswordUpdate = typeof password === 'string' && password.trim().length > 0;
+      if (hasPasswordUpdate && password.trim().length < 6) {
+        return res.status(400).json({ status: "error", message: "Le mot de passe doit contenir au moins 6 caractères." });
+      }
+
+      // Revoke active sessions whenever password changes or a non-primary user's role/permissions are modified
+      const shouldBumpSession = hasPasswordUpdate || (!isPrimaryAdmin && (role !== undefined || permissions !== undefined));
+      const nextSessionVersion = shouldBumpSession ? (existing.session_version || 1) + 1 : (existing.session_version || 1);
+
+      if (hasPasswordUpdate) {
+        const hashedPassword = await hashPassword(password.trim());
         await db.prepare(`
           UPDATE users 
-          SET role = ?, permissions = ?, password = ?, updated_at = CURRENT_TIMESTAMP
+          SET role = ?, permissions = ?, password = ?, session_version = ?, updated_at = CURRENT_TIMESTAMP
           WHERE id = ?
-        `).run(role, JSON.stringify(permissions), hashedPassword, id);
+        `).run(nextRole, JSON.stringify(nextPerms), hashedPassword, nextSessionVersion, id);
       } else {
         await db.prepare(`
           UPDATE users 
-          SET role = ?, permissions = ?, updated_at = CURRENT_TIMESTAMP
+          SET role = ?, permissions = ?, session_version = ?, updated_at = CURRENT_TIMESTAMP
           WHERE id = ?
-        `).run(role, JSON.stringify(permissions), id);
+        `).run(nextRole, JSON.stringify(nextPerms), nextSessionVersion, id);
       }
-      logActivity(req, 'STAFF', 'update', `Compte utilisateur modifié : ${id} (${role})`, 'system', 'System');
+      logActivity(req, 'STAFF', 'update', `Compte utilisateur modifié : ${existing.username} (${nextRole})`);
       res.json({ status: "success" });
     } catch (error: any) {
-      res.status(500).json({ status: "error", message: error.message });
+      res.status(500).json({ status: "error", message: safeErrorMessage(error) });
     }
   });
 
@@ -589,19 +728,20 @@ async function startServer() {
     }
     try {
       await db.prepare('DELETE FROM users WHERE id = ?').run(id);
-      logActivity(req, 'STAFF', 'delete', `Compte utilisateur supprimé : ${id}`, 'system', 'System');
+      logActivity(req, 'STAFF', 'delete', `Compte utilisateur supprimé : ${id}`);
       res.json({ status: "success" });
     } catch (error: any) {
-      res.status(500).json({ status: "error", message: error.message });
+      res.status(500).json({ status: "error", message: safeErrorMessage(error) });
     }
   });
 
   // --- Products API ---
   app.get("/api/products", async (req, res) => {
     try {
+      const canSeeCost = hasPermission(req, 'viewCostPrice');
       if (req.query.page) {
-        const page = parseInt(req.query.page as string) || 1;
-        const limit = parseInt(req.query.limit as string) || 50;
+        const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
+        const limit = Math.min(200, Math.max(1, parseInt(req.query.limit as string, 10) || 50));
         const search = req.query.search ? `%${req.query.search}%` : null;
         
         let query = `
@@ -629,10 +769,11 @@ async function startServer() {
         query += ' ORDER BY COALESCE(sales.sold_qty, 0) DESC, p.name ASC LIMIT ? OFFSET ?';
         
         const totalResult = await db.prepare(countQuery).get(...params) as any;
-        const total = totalResult?.count ? parseInt(totalResult.count) : 0;
+        const total = totalResult?.count ? parseInt(totalResult.count, 10) : 0;
         const products = await db.prepare(query).all(...params, limit, (page - 1) * limit);
+        const data = toCamel(products).map((p: any) => (canSeeCost ? p : { ...p, costPrice: 0 }));
         
-        return res.json({ data: toCamel(products), total, page, limit });
+        return res.json({ data, total, page, limit });
       }
 
       const query = `
@@ -661,10 +802,20 @@ async function startServer() {
 
       const productsWithLots = products.map((p: any) => {
         const pLots = lotsByProduct[p.id] || [];
-        const latestLot = pLots.length > 0 ? pLots[pLots.length - 1] : null;
-        const currentCostPrice = latestLot && latestLot.costPrice !== undefined ? latestLot.costPrice : p.cost_price;
+        const totalLotQty = pLots.reduce((s: number, l: any) => s + (Number(l.qty) || 0), 0);
+        const totalLotCost = pLots.reduce((s: number, l: any) => s + (Number(l.qty) || 0) * (Number(l.costPrice) || 0), 0);
+        // Use exact Weighted Average Cost (WAC) across active FIFO lots
+        const currentCostPrice = totalLotQty > 0 ? round2(totalLotCost / totalLotQty) : Number(p.cost_price || 0);
+        const camel = toCamel(p);
+        if (!canSeeCost) {
+          return {
+            ...camel,
+            costPrice: 0,
+            lots: []
+          };
+        }
         return {
-          ...toCamel(p),
+          ...camel,
           costPrice: currentCostPrice,
           lots: pLots
         };
@@ -673,7 +824,7 @@ async function startServer() {
       res.json(productsWithLots);
     } catch (err: any) {
       console.error("Error in GET /api/products:", err);
-      res.status(500).json({ status: "error", message: "Failed to fetch products from database", details: err.message });
+      res.status(500).json({ status: "error", message: safeErrorMessage(err, "Failed to fetch products from database") });
     }
   });
 
@@ -740,20 +891,27 @@ async function startServer() {
     }
   });
 
+  // Complete list of tables to include in backups (includes FIFO lots, returns, and drafts)
+  const FULL_BACKUP_TABLES = [
+    'users', 'categories', 'products', 'product_lots', 'customers', 
+    'sales', 'sale_items', 'payments', 'stock_movements', 
+    'customer_history', 'customer_returns', 'activity_log', 'suppliers', 'supplier_history',
+    'draft_sales', 'settings', 'financial_reports_archive'
+  ];
+
   // --- Auto-backup logic ---
   const performAutoBackup = async () => {
     try {
-      const tables = [
-        'users', 'categories', 'products', 'customers', 
-        'sales', 'sale_items', 'payments', 'stock_movements', 
-        'customer_history', 'activity_log', 'suppliers', 'supplier_history',
-        'settings'
-      ];
       const data: any = {};
-      for (const table of tables) {
-        data[table] = await db.prepare(`SELECT * FROM ${table}`).all();
+      for (const table of FULL_BACKUP_TABLES) {
+        if (table === 'users') {
+          // Omit password hashes from emailed/disk backups for security
+          data[table] = await db.prepare(`SELECT id, username, role, email, permissions, session_version, updated_at, created_at FROM users`).all();
+        } else {
+          data[table] = await db.prepare(`SELECT * FROM ${table}`).all();
+        }
       }
-      data.version = "1.0";
+      data.version = "2.0";
       data.date = new Date().toISOString();
 
       const filename = `auto_backup_${new Date().toISOString().split('T')[0]}.json`;
@@ -761,10 +919,10 @@ async function startServer() {
       
       try {
         if (!fs.existsSync('./backups')) fs.mkdirSync('./backups');
-        fs.writeFileSync(`./backups/${filename}`, backupContent);
+        fs.writeFileSync(`./backups/${filename}`, backupContent, { mode: 0o600 });
         await db.prepare('INSERT INTO backup_history (id, filename) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET filename = EXCLUDED.filename').run('latest', filename);
         console.log(`Auto-backup saved to disk: ${filename}`);
-      } catch (fsErr) {
+      } catch (fsErr: any) {
         console.log(`Could not save backup to local disk (likely read-only cloud env), skipping local save. Error: ${fsErr.message}`);
       }
 
@@ -805,14 +963,14 @@ async function startServer() {
     } catch (err: any) {
       console.error("Auto-backup failed:", err);
       // Improve error message for SMTP authentication failures
-      if (err.message.includes('535') || err.message.toLowerCase().includes('invalid login') || err.message.toLowerCase().includes('authentication failed')) {
+      if (err.message?.includes('535') || err.message?.toLowerCase().includes('invalid login') || err.message?.toLowerCase().includes('authentication failed')) {
         throw new Error("SMTP_AUTH_FAILED: If using Gmail, please use an 'App Password' from your Google Account settings.");
       }
       throw err;
     }
   };
 
-  // --- Google Drive Auto-backup logic (Every 5 hours) ---
+  // --- Google Drive Auto-backup logic ---
   const performDriveAutoBackup = async () => {
     try {
       const authData = (await db.prepare('SELECT tokens FROM google_auth WHERE id = ?').get('main')) as any;
@@ -847,17 +1005,15 @@ async function startServer() {
 
       const drive = google.drive({ version: 'v3', auth: oauth2Client });
 
-      const tables = [
-        'users', 'categories', 'products', 'customers', 
-        'sales', 'sale_items', 'payments', 'stock_movements', 
-        'customer_history', 'activity_log', 'suppliers', 'supplier_history',
-        'settings'
-      ];
       const data: any = {};
-      for (const table of tables) {
-        data[table] = await db.prepare(`SELECT * FROM ${table}`).all();
+      for (const table of FULL_BACKUP_TABLES) {
+        if (table === 'users') {
+          data[table] = await db.prepare(`SELECT id, username, role, email, permissions, session_version, updated_at, created_at FROM users`).all();
+        } else {
+          data[table] = await db.prepare(`SELECT * FROM ${table}`).all();
+        }
       }
-      const backupContent = JSON.stringify({ data, timestamp: new Date().toISOString() }, null, 2);
+      const backupContent = JSON.stringify({ data, version: "2.0", timestamp: new Date().toISOString() }, null, 2);
       const fileName = `POS_AutoBackup_${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
 
       const fileMetadata = {
@@ -883,12 +1039,21 @@ async function startServer() {
     }
   };
 
-  // Each full backup reads the WHOLE database (~6 MB of network transfer on Neon).
-  // Render restarts the server often (sleep/wake), so we must NOT back up on every
-  // startup. This guard makes sure a scheduled backup runs at most once per `minHours`,
-  // using a timestamp stored in the database (survives restarts).
+  const isAutoBackupEnabled = async (): Promise<boolean> => {
+    try {
+      const row = (await db.prepare('SELECT auto_backup FROM settings WHERE id = ?').get('main')) as any;
+      return row?.auto_backup !== false;
+    } catch {
+      return true;
+    }
+  };
+
   const shouldRunScheduledBackup = async (key: string, minHours: number): Promise<boolean> => {
     try {
+      if (!(await isAutoBackupEnabled())) {
+        console.log(`Scheduled backup "${key}" skipped (disabled in settings).`);
+        return false;
+      }
       const row = (await db.prepare(
         'SELECT EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - created_at)) / 3600 AS hours_ago FROM backup_history WHERE id = ?'
       ).get(key)) as any;
@@ -932,7 +1097,7 @@ async function startServer() {
   setInterval(runScheduledEmailBackup, 6 * 60 * 60 * 1000);
   setInterval(runScheduledDriveBackup, 6 * 60 * 60 * 1000);
 
-  app.post("/api/backup/email/send", authMiddleware, async (req, res) => {
+  app.post("/api/backup/email/send", authMiddleware, requireAdmin, async (req, res) => {
     try {
       const result = await performAutoBackup();
       if (result.emailSent) {
@@ -944,11 +1109,11 @@ async function startServer() {
       if (err.message && err.message.includes('SMTP_AUTH_FAILED')) {
         return res.status(400).json({ status: "error", message: err.message });
       }
-      res.status(500).json({ status: "error", message: err.message });
+      res.status(500).json({ status: "error", message: safeErrorMessage(err) });
     }
   });
 
-  app.get("/api/backup/latest", authMiddleware, async (req, res) => {
+  app.get("/api/backup/latest", authMiddleware, requireAdmin, async (req, res) => {
     try {
       const latest = (await db.prepare('SELECT * FROM backup_history WHERE id = ?').get('latest')) as any;
       res.json(latest || null);
@@ -957,20 +1122,26 @@ async function startServer() {
     }
   });
 
-  app.get("/api/backup", authMiddleware, async (req, res) => {
+  app.get("/api/backup", authMiddleware, requireAdmin, async (req, res) => {
     try {
       const data = {
         products: await db.prepare('SELECT * FROM products').all(),
+        productLots: await db.prepare('SELECT * FROM product_lots').all(),
         categories: await db.prepare('SELECT * FROM categories').all(),
         customers: await db.prepare('SELECT * FROM customers').all(),
         suppliers: await db.prepare('SELECT * FROM suppliers').all(),
         sales: await db.prepare('SELECT * FROM sales').all(),
         saleItems: await db.prepare('SELECT * FROM sale_items').all(),
         payments: await db.prepare('SELECT * FROM payments').all(),
+        customerHistory: await db.prepare('SELECT * FROM customer_history').all(),
+        customerReturns: await db.prepare('SELECT * FROM customer_returns').all(),
         supplierHistory: await db.prepare('SELECT * FROM supplier_history').all(),
+        stockMovements: await db.prepare('SELECT * FROM stock_movements').all(),
         activityLog: await db.prepare('SELECT * FROM activity_log').all(),
+        draftSales: await db.prepare('SELECT * FROM draft_sales').all(),
         settings: await db.prepare('SELECT * FROM settings').all(),
-        version: "1.0",
+        financialReportsArchive: await db.prepare('SELECT * FROM financial_reports_archive').all(),
+        version: "2.0",
         date: new Date().toISOString()
       };
       res.json(data);
@@ -979,125 +1150,174 @@ async function startServer() {
     }
   });
 
-  app.post("/api/products", validate(schemas.productSchema), async (req, res) => {
-    const { name, price, costPrice, qty, minStock, barcode, categoryId, supplier, supplierId, actor, isArchived } = req.body;
+  app.post("/api/products", requirePermission('editStock', 'stock'), validate(schemas.productSchema), async (req, res) => {
+    const { name, price, costPrice, qty, minStock, barcode, categoryId, supplier, supplierId } = req.body;
+    const caller = (req as any).user;
+    const verifiedActor = caller?.userId || caller?.username || 'system';
     const id = uuidv4();
     try {
-      await db.prepare(`
-        INSERT INTO products (id, name, price, cost_price, qty, min_stock, barcode, category_id, supplier, supplier_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(id, name, price, costPrice, qty, minStock, barcode, categoryId, supplier, supplierId);
-      
-      // Record initial stock movement
-      await db.prepare(`
-        INSERT INTO stock_movements (id, product_id, product_name, type, quantity, reason, actor, cost_price)
-        VALUES (?, ?, ?, 'create', ?, 'Stock Initial / مخزون أولي', ?, ?)
-      `).run(uuidv4(), id, name, qty, actor || 'System', costPrice || 0);
-
-      // Create initial lot entry if qty > 0
-      if (qty > 0) {
+      await db.transaction(async () => {
         await db.prepare(`
-          INSERT INTO product_lots (id, product_id, qty, cost_price, supplier, supplier_id)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `).run(uuidv4(), id, qty, costPrice || 0, supplier || null, supplierId || null);
-      }
-
-      // Update supplier debt if qty > 0 and supplierId provided
-      if (qty > 0 && supplierId && costPrice > 0) {
-        const costAmount = (costPrice || 0) * qty;
-        await db.prepare('UPDATE suppliers SET debt = debt + ? WHERE id = ?').run(costAmount, supplierId);
+          INSERT INTO products (id, name, price, cost_price, qty, min_stock, barcode, category_id, supplier, supplier_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(id, name, round2(price), round2(costPrice), round3(qty), minStock, barcode || null, categoryId || null, supplier || null, supplierId || null);
+        
+        // Record initial stock movement
         await db.prepare(`
-          INSERT INTO supplier_history (id, supplier_id, type, amount, description)
-          VALUES (?, ?, 'CHARGE', ?, ?)
-        `).run(uuidv4(), supplierId, costAmount, `Initial stock: ${name} (${qty} units)`);
-      }
+          INSERT INTO stock_movements (id, product_id, product_name, type, quantity, reason, actor, cost_price)
+          VALUES (?, ?, ?, 'create', ?, 'Stock Initial / مخزون أولي', ?, ?)
+        `).run(uuidv4(), id, name, round3(qty), verifiedActor, round2(costPrice || 0));
 
-      logActivity(req, 'PRODUCT', 'create', `Produit ajouté : ${name} (Qté : ${qty})`, 'system', 'System');
+        // Create initial lot entry if qty > 0
+        if (qty > 0) {
+          await db.prepare(`
+            INSERT INTO product_lots (id, product_id, qty, cost_price, supplier, supplier_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+          `).run(uuidv4(), id, round3(qty), round2(costPrice || 0), supplier || null, supplierId || null);
+        }
+
+        // Update supplier debt if qty > 0 and supplierId provided
+        if (qty > 0 && supplierId && costPrice > 0) {
+          const costAmount = round2((costPrice || 0) * qty);
+          await db.prepare('UPDATE suppliers SET debt = debt + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(costAmount, supplierId);
+          await db.prepare(`
+            INSERT INTO supplier_history (id, supplier_id, type, amount, description, payment_method)
+            VALUES (?, ?, 'CHARGE', ?, ?, 'CREDIT')
+          `).run(uuidv4(), supplierId, costAmount, `Initial stock: ${name} (${qty} units)`);
+        }
+      });
+
+      logActivity(req, 'PRODUCT', 'create', `Produit ajouté : ${name} (Qté : ${qty})`);
       res.json({ status: "success", id });
-    } catch (error) {
-      res.status(500).json({ status: "error", message: error.message });
+    } catch (error: any) {
+      res.status(500).json({ status: "error", message: safeErrorMessage(error) });
     }
   });
 
-  app.put("/api/products/:id", validate(schemas.productSchema), async (req, res) => {
+  app.put("/api/products/:id", requirePermission('editStock'), validate(schemas.productSchema), async (req, res) => {
     const { id } = req.params;
-    const { name, price, costPrice, qty, minStock, barcode, categoryId, supplier, supplierId, actor, isArchived } = req.body;
+    const { name, price, costPrice, qty, minStock, barcode, categoryId, supplier, supplierId, isArchived } = req.body;
+    const caller = (req as any).user;
+    const verifiedActor = caller?.userId || caller?.username || 'system';
     try {
-      const oldProduct = await db.prepare('SELECT * FROM products WHERE id = ?').get(id) as any;
-      
-      let finalQty = qty;
-      if (Boolean(isArchived) && Number(finalQty) > 0) {
-        return res.status(400).json({ 
-          status: "error", 
-          message: "Impossible d'archiver un produit ayant encore du stock (> 0). La quantité doit être 0." 
-        });
-      }
-      const caller = (req as any).user;
-      if (caller && !isAdminUser(req) && caller.role !== 'manager' && oldProduct && Number(qty) !== Number(oldProduct.qty)) {
-        finalQty = oldProduct.qty;
-      }
+      let details = `Modification [${name || 'Produit'}]`;
+      let finalQty = round3(qty);
+      let finalMinStock = minStock;
+      let oldProductName = name;
 
-      await db.prepare(`
-        UPDATE products 
-        SET name = ?, price = ?, cost_price = ?, qty = ?, min_stock = ?, barcode = ?, category_id = ?, supplier = ?, supplier_id = ?, is_archived = ?, updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `).run(name, price, costPrice, finalQty, minStock, barcode, categoryId, supplier, supplierId, isArchived !== undefined ? Boolean(isArchived) : Boolean(oldProduct?.is_archived), id);
+      await db.transaction(async () => {
+        const oldProduct = await db.prepare('SELECT * FROM products WHERE id = ? FOR UPDATE').get(id) as any;
+        if (!oldProduct) {
+          throw Object.assign(new Error("Produit introuvable"), { statusCode: 404 });
+        }
+        oldProductName = oldProduct.name;
 
-      // Keep product lots synchronized with cost_price and quantity
-      const activeLots = await db.prepare('SELECT id, qty, cost_price FROM product_lots WHERE product_id = ? AND qty > 0 ORDER BY created_at ASC').all(id);
-      if (activeLots.length === 1) {
-        await db.prepare('UPDATE product_lots SET cost_price = ?, qty = ? WHERE id = ?').run(costPrice || 0, finalQty, activeLots[0].id);
-      } else if (activeLots.length > 1) {
-        // Update the latest active lot's cost_price so that currentCostPrice reflects the updated costPrice
-        await db.prepare('UPDATE product_lots SET cost_price = ? WHERE id = ?').run(costPrice || 0, activeLots[activeLots.length - 1].id);
-      } else if (activeLots.length === 0 && finalQty > 0) {
+        if (caller && !isAdminUser(req) && caller.role !== 'manager' && Number(qty) !== Number(oldProduct.qty)) {
+          finalQty = Number(oldProduct.qty);
+        }
+
+        if (Boolean(isArchived) && Math.abs(Number(finalQty)) > 0.001) {
+          throw Object.assign(
+            new Error("Impossible d'archiver un produit ayant encore du stock (!= 0). La quantité doit être 0."),
+            { statusCode: 400 }
+          );
+        }
+
+        // Non-admins without viewCostPrice keep existing cost_price
+        const effectiveCostPrice = hasPermission(req, 'viewCostPrice') ? round2(costPrice) : Number(oldProduct.cost_price || 0);
+
         await db.prepare(`
-          INSERT INTO product_lots (id, product_id, qty, cost_price, supplier, supplier_id)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `).run(uuidv4(), id, finalQty, costPrice || 0, supplier || null, supplierId || null);
-      }
-      
-      let details = `Modification [${name || oldProduct?.name || 'Produit'}]`;
-      if (oldProduct) {
-        let changes = [];
+          UPDATE products 
+          SET name = ?, price = ?, cost_price = ?, qty = ?, min_stock = ?, barcode = ?, category_id = ?, supplier = ?, supplier_id = ?, is_archived = ?, updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `).run(
+          name,
+          round2(price),
+          effectiveCostPrice,
+          finalQty,
+          minStock,
+          barcode || null,
+          categoryId || null,
+          supplier || null,
+          supplierId || null,
+          isArchived !== undefined ? Boolean(isArchived) : Boolean(oldProduct.is_archived),
+          id
+        );
+
+        // Keep product_lots strictly synchronized with finalQty and cost_price across 0, 1, or N lots
+        const activeLots = await db.prepare('SELECT id, qty, cost_price FROM product_lots WHERE product_id = ? AND qty > 0 ORDER BY created_at ASC FOR UPDATE').all(id) as any[];
+        const totalLotQty = activeLots.reduce((s: number, l: any) => s + Number(l.qty || 0), 0);
+
+        if (activeLots.length === 1) {
+          await db.prepare('UPDATE product_lots SET cost_price = ?, qty = ? WHERE id = ?').run(effectiveCostPrice, finalQty, activeLots[0].id);
+        } else if (activeLots.length > 1) {
+          const qtyDelta = round3(finalQty - totalLotQty);
+          if (qtyDelta > 0.0001) {
+            await db.prepare(`
+              INSERT INTO product_lots (id, product_id, qty, cost_price, supplier, supplier_id)
+              VALUES (?, ?, ?, ?, ?, ?)
+            `).run(uuidv4(), id, qtyDelta, effectiveCostPrice, supplier || null, supplierId || null);
+          } else if (qtyDelta < -0.0001) {
+            let toRemove = Math.abs(qtyDelta);
+            for (const lot of activeLots) {
+              if (toRemove <= 0) break;
+              const dec = Math.min(Number(lot.qty), toRemove);
+              await db.prepare('UPDATE product_lots SET qty = qty - ? WHERE id = ?').run(round3(dec), lot.id);
+              toRemove = round3(toRemove - dec);
+            }
+          }
+          // If cost price was explicitly edited by admin/authorized user, update latest lot and recompute WAC
+          if (hasPermission(req, 'viewCostPrice') && Math.abs(effectiveCostPrice - Number(oldProduct.cost_price || 0)) > 0.005) {
+            await db.prepare('UPDATE product_lots SET cost_price = ? WHERE id = ?').run(effectiveCostPrice, activeLots[activeLots.length - 1].id);
+          }
+          await syncProductWac(id);
+        } else if (activeLots.length === 0 && finalQty > 0) {
+          await db.prepare(`
+            INSERT INTO product_lots (id, product_id, qty, cost_price, supplier, supplier_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+          `).run(uuidv4(), id, finalQty, effectiveCostPrice, supplier || null, supplierId || null);
+        }
+        
+        details = `Modification [${name || oldProduct.name || 'Produit'}]`;
+        const changes: string[] = [];
         if (String(oldProduct.name) !== String(name)) changes.push(`Nom: ${oldProduct.name}->${name}`);
-        if (String(oldProduct.price) !== String(price)) changes.push(`Prix: ${oldProduct.price}->${price}`);
-        if (String(oldProduct.cost_price) !== String(costPrice)) changes.push(`Coût: ${oldProduct.cost_price}->${costPrice}`);
-        if (String(oldProduct.qty) !== String(qty)) changes.push(`Qté: ${oldProduct.qty}->${qty}`);
-        if (String(oldProduct.min_stock) !== String(minStock)) changes.push(`MinStock: ${oldProduct.min_stock}->${minStock}`);
+        if (Number(oldProduct.price) !== round2(price)) changes.push(`Prix: ${oldProduct.price}->${round2(price)}`);
+        if (Number(oldProduct.cost_price) !== effectiveCostPrice) changes.push(`Coût: ${oldProduct.cost_price}->${effectiveCostPrice}`);
+        if (Number(oldProduct.qty) !== finalQty) changes.push(`Qté: ${oldProduct.qty}->${finalQty}`);
+        if (Number(oldProduct.min_stock) !== Number(minStock)) changes.push(`MinStock: ${oldProduct.min_stock}->${minStock}`);
         if (String(oldProduct.barcode || '') !== String(barcode || '')) changes.push(`Code-barres: ${oldProduct.barcode || 'aucun'}->${barcode || 'aucun'}`);
         if (String(oldProduct.category_id || '') !== String(categoryId || '')) changes.push(`Catégorie: Changée`);
         if (String(oldProduct.supplier || '') !== String(supplier || '')) changes.push(`Fournisseur: ${oldProduct.supplier || 'aucun'}->${supplier || 'aucun'}`);
         if (changes.length > 0) {
-            details += ` : ${changes.join(', ')}`;
+          details += ` : ${changes.join(', ')}`;
         }
-      }
+        
+        const qtyDiff = round3(finalQty - Number(oldProduct.qty || 0));
+        await db.prepare(`
+          INSERT INTO stock_movements (id, product_id, product_name, type, quantity, reason, actor, cost_price)
+          VALUES (?, ?, ?, 'update', ?, ?, ?, ?)
+        `).run(uuidv4(), id, name, qtyDiff, details, verifiedActor, effectiveCostPrice);
+      });
       
-      const qtyDiff = finalQty - (oldProduct?.qty || 0);
-      await db.prepare(`
-        INSERT INTO stock_movements (id, product_id, product_name, type, quantity, reason, actor, cost_price)
-        VALUES (?, ?, ?, 'update', ?, ?, ?, ?)
-      `).run(uuidv4(), id, name, qtyDiff, details, actor || 'System', costPrice || 0);
-      
-      logActivity(req, 'PRODUCT', 'update', details, 'system', 'System');
+      logActivity(req, 'PRODUCT', 'update', details);
 
-      if (finalQty > (minStock || 5)) {
-        await resolveStockNotification(name || oldProduct?.name);
-      } else {
+      if (finalQty > (finalMinStock || 5)) {
+        await resolveStockNotification(name || oldProductName);
+      } else if (!isArchived) {
         await createNotification('STOCK', 'تنبيه مخزون منخفض / Low Stock Alert', 
           `${name}: Current quantity is ${finalQty}`);
       }
 
       res.json({ status: "success" });
-    } catch (error) {
-      res.status(500).json({ status: "error", message: error.message });
+    } catch (error: any) {
+      const code = error?.statusCode || 500;
+      res.status(code).json({ status: "error", message: code < 500 ? error.message : safeErrorMessage(error) });
     }
   });
 
-  
-  app.put("/api/products/:id/archive", async (req, res) => {
+  app.put("/api/products/:id/archive", requirePermission('editStock'), async (req, res) => {
     const { id } = req.params;
-    const { isArchived } = req.body;
+    const { isArchived } = req.body || {};
     try {
       const oldProduct = await db.prepare('SELECT * FROM products WHERE id = ?').get(id) as any;
       if (!oldProduct) {
@@ -1105,10 +1325,10 @@ async function startServer() {
       }
 
       const archivedBool = Boolean(isArchived !== false);
-      if (archivedBool && Number(oldProduct.qty) > 0) {
+      if (archivedBool && Math.abs(Number(oldProduct.qty)) > 0.001) {
         return res.status(400).json({ 
           status: "error", 
-          message: "Impossible d'archiver un produit ayant encore du stock (> 0). La quantité doit être 0." 
+          message: "Impossible d'archiver un produit ayant encore du stock (!= 0). La quantité doit être 0." 
         });
       }
       await db.prepare('UPDATE products SET is_archived = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
@@ -1116,10 +1336,10 @@ async function startServer() {
 
       if (archivedBool) {
         await resolveStockNotification(oldProduct.name);
-        logActivity(req, 'PRODUCT', 'archive', `Produit archivé : ${oldProduct.name}`, 'system', 'System');
+        logActivity(req, 'PRODUCT', 'archive', `Produit archivé : ${oldProduct.name}`);
       } else {
-        logActivity(req, 'PRODUCT', 'unarchive', `Produit restauré depuis les archives : ${oldProduct.name}`, 'system', 'System');
-        if (oldProduct.qty <= (oldProduct.min_stock || 5)) {
+        logActivity(req, 'PRODUCT', 'unarchive', `Produit restauré depuis les archives : ${oldProduct.name}`);
+        if (Number(oldProduct.qty) <= (oldProduct.min_stock || 5)) {
           await createNotification('STOCK', 'تنبيه مخزون منخفض / Low Stock Alert', 
             `${oldProduct.name}: Current quantity is ${oldProduct.qty}`);
         }
@@ -1128,54 +1348,49 @@ async function startServer() {
       res.json({ status: "success", isArchived: archivedBool });
     } catch (error: any) {
       console.error("Error in archiving product:", error);
-      res.status(500).json({ status: "error", message: error.message });
+      res.status(500).json({ status: "error", message: safeErrorMessage(error) });
     }
   });
 
   app.delete("/api/products/:id", async (req, res) => {
     try {
-      const oldProduct = await db.prepare('SELECT * FROM products WHERE id = ?').get(req.params.id) as any;
-      if (!oldProduct) {
-        return res.status(404).json({ status: "error", message: "Produit introuvable" });
-      }
-
-      // Security Check: Only Admin (gamra) or user with deleteProducts permission is allowed to delete products
       const caller = (req as any).user;
       const canDeleteProduct = isAdminUser(req) || Boolean(caller?.permissions?.deleteProducts);
 
       if (!canDeleteProduct) {
         return res.status(403).json({ 
           status: "error", 
-          message: "Accès refusé : Seul l'administrateur (gamra) est autorisé à supprimer des produits du système." 
+          message: "Accès refusé : Seul l'administrateur est autorisé à supprimer des produits du système." 
         });
       }
 
-      // Stock Check: Product stock must be 0 to allow deletion
-      if (Number(oldProduct.qty) > 0) {
-        return res.status(400).json({ 
-          status: "error", 
-          message: `Impossible de supprimer le produit "${oldProduct.name}" car le stock n'est pas à 0 (quantité restante: ${oldProduct.qty}).` 
-        });
-      }
+      let deletedProductName = '';
+      await db.transaction(async () => {
+        const oldProduct = await db.prepare('SELECT * FROM products WHERE id = ? FOR UPDATE').get(req.params.id) as any;
+        if (!oldProduct) {
+          throw Object.assign(new Error("Produit introuvable"), { statusCode: 404 });
+        }
 
-      if (oldProduct && oldProduct.supplier_id && oldProduct.qty > 0 && oldProduct.cost_price > 0) {
-        const costAmount = oldProduct.qty * oldProduct.cost_price;
-        await db.prepare('UPDATE suppliers SET debt = debt - ? WHERE id = ?').run(costAmount, oldProduct.supplier_id);
-        await db.prepare(`
-          INSERT INTO supplier_history (id, supplier_id, type, amount, description)
-          VALUES (?, ?, 'PAYMENT', ?, ?)
-        `).run(uuidv4(), oldProduct.supplier_id, costAmount, `Product deleted, stock debt removed: ${oldProduct.name}`);
-      }
+        // Stock Check: Product stock must be 0 (neither positive nor negative) to allow deletion
+        if (Math.abs(Number(oldProduct.qty)) > 0.001) {
+          throw Object.assign(
+            new Error(`Impossible de supprimer le produit "${oldProduct.name}" car le stock n'est pas à 0 (quantité restante: ${oldProduct.qty}).`),
+            { statusCode: 400 }
+          );
+        }
 
-      if (oldProduct?.name) {
-        await resolveStockNotification(oldProduct.name);
-      }
+        deletedProductName = oldProduct.name;
+        await db.prepare('DELETE FROM products WHERE id = ?').run(req.params.id);
+      });
 
-      await db.prepare('DELETE FROM products WHERE id = ?').run(req.params.id);
-      logActivity(req, 'PRODUCT', 'delete', `Produit supprimé par l'admin : ${oldProduct.name}`, callerId || 'admin', callerName || 'gamra');
+      if (deletedProductName) {
+        await resolveStockNotification(deletedProductName);
+      }
+      logActivity(req, 'PRODUCT', 'delete', `Produit supprimé : ${deletedProductName}`, caller?.userId || 'admin', caller?.username || 'admin');
       res.json({ status: "success" });
     } catch (error: any) {
-      res.status(500).json({ status: "error", message: error.message });
+      const code = error?.statusCode || 500;
+      res.status(code).json({ status: "error", message: code < 500 ? error.message : safeErrorMessage(error) });
     }
   });
 
@@ -1303,108 +1518,161 @@ async function startServer() {
     }
   });
 
-  app.post("/api/products/:id/adjust", async (req, res) => {
+  app.post("/api/products/:id/adjust", requirePermission('editStock'), validate(schemas.productAdjustSchema), async (req, res) => {
     const { id } = req.params;
-    const { type, quantity, reason, actor, supplierId, costPrice } = req.body;
+    const { type, quantity, reason, supplierId, costPrice } = req.body;
+    const caller = (req as any).user;
+    const verifiedActor = caller?.userId || caller?.username || 'system';
     const movementId = uuidv4();
 
-    const transaction = async () => {
-      const product = (await db.prepare('SELECT name, qty, cost_price, min_stock, is_archived FROM products WHERE id = ?').get(id)) as any;
-      if (!product) throw new Error("Product not found");
+    try {
+      let notifInfo: { name: string; newQty: number; minStock: number; isArchived: boolean } | null = null;
+      let logDetails = '';
 
-      const newQty = type === 'in' ? product.qty + quantity : product.qty - quantity;
-      
-      const unitCost = costPrice !== undefined && costPrice !== null ? costPrice : (product.cost_price || 0);
-      const costAmount = unitCost * quantity;
+      await db.transaction(async () => {
+        const product = (await db.prepare(
+          'SELECT name, qty, cost_price, min_stock, is_archived, supplier, supplier_id FROM products WHERE id = ? FOR UPDATE'
+        ).get(id)) as any;
+        if (!product) {
+          throw Object.assign(new Error("Produit introuvable"), { statusCode: 404 });
+        }
 
-      if (type === 'in') {
-        await db.prepare('UPDATE products SET qty = ?, cost_price = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(newQty, unitCost, id);
+        const currentQty = Number(product.qty || 0);
+        const adjQty = round3(quantity);
+
+        if (type === 'out' && adjQty > currentQty + 0.0001) {
+          throw Object.assign(
+            new Error(`Stock insuffisant pour la sortie (${product.name} : disponible ${currentQty}, demandé ${adjQty}).`),
+            { statusCode: 400 }
+          );
+        }
+
+        const newQty = type === 'in' ? round3(currentQty + adjQty) : round3(currentQty - adjQty);
+        let unitCost = costPrice !== undefined && costPrice !== null ? round2(costPrice) : round2(product.cost_price || 0);
+
+        if (type === 'in') {
+          await db.prepare('UPDATE products SET qty = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(newQty, id);
+          let resolvedSupplierName = product.supplier || null;
+          if (supplierId && supplierId !== product.supplier_id) {
+            const supRow = await db.prepare('SELECT name FROM suppliers WHERE id = ?').get(supplierId) as any;
+            if (supRow?.name) resolvedSupplierName = supRow.name;
+          }
+          await db.prepare(`
+            INSERT INTO product_lots (id, product_id, qty, cost_price, supplier, supplier_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+          `).run(uuidv4(), id, adjQty, unitCost, resolvedSupplierName, supplierId || product.supplier_id || null);
+          // Recompute Weighted Average Cost (WAC) across all active lots
+          await syncProductWac(id);
+        } else {
+          await db.prepare('UPDATE products SET qty = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(newQty, id);
+          let rem = adjQty;
+          let totalFifoCost = 0;
+          const activeLots = await db.prepare('SELECT id, qty, cost_price FROM product_lots WHERE product_id = ? AND qty > 0 ORDER BY created_at ASC FOR UPDATE').all(id) as any[];
+          for (const lot of activeLots) {
+            if (rem <= 0) break;
+            const deduct = Math.min(Number(lot.qty), rem);
+            await db.prepare('UPDATE product_lots SET qty = qty - ? WHERE id = ?').run(round3(deduct), lot.id);
+            totalFifoCost += deduct * Number(lot.cost_price || 0);
+            rem = round3(rem - deduct);
+          }
+          if (rem > 0) {
+            totalFifoCost += rem * Number(product.cost_price || 0);
+          }
+          // Record true FIFO weighted unit cost for damages and stock outs
+          unitCost = adjQty > 0 ? round2(totalFifoCost / adjQty) : round2(product.cost_price || 0);
+          await syncProductWac(id);
+        }
+
+        const costAmount = round2(unitCost * adjQty);
+
         await db.prepare(`
-          INSERT INTO product_lots (id, product_id, qty, cost_price, supplier, supplier_id)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `).run(uuidv4(), id, quantity, unitCost, product.supplier || null, supplierId || product.supplier_id || null);
-      } else {
-        await db.prepare('UPDATE products SET qty = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(newQty, id);
-      }
-      if (type === 'out') {
-        let rem = quantity;
-        const activeLots = await db.prepare('SELECT id, qty FROM product_lots WHERE product_id = ? AND qty > 0 ORDER BY created_at ASC').all(id);
-        for (const lot of activeLots) {
-          if (rem <= 0) break;
-          const deduct = Math.min(lot.qty, rem);
-          await db.prepare('UPDATE product_lots SET qty = qty - ? WHERE id = ?').run(deduct, lot.id);
-          rem -= deduct;
+          INSERT INTO stock_movements (id, product_id, product_name, type, quantity, reason, actor, cost_price)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(movementId, id, product.name, type, adjQty, reason || '', verifiedActor, unitCost);
+
+        // If stock in and supplier provided, update supplier debt
+        if (type === 'in' && supplierId && costAmount > 0) {
+          await db.prepare('UPDATE suppliers SET debt = debt + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(costAmount, supplierId);
+          await db.prepare(`
+            INSERT INTO supplier_history (id, supplier_id, type, amount, description, payment_method)
+            VALUES (?, ?, 'CHARGE', ?, ?, 'CREDIT')
+          `).run(uuidv4(), supplierId, costAmount, `Stock Refill: ${product.name} (${adjQty} units @ ${unitCost})`);
+        } else if (type === 'out' && supplierId && costAmount > 0) {
+          // Merchandise return to supplier — use RETURN payment_method so it does not pollute cash flow
+          await db.prepare('UPDATE suppliers SET debt = debt - ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(costAmount, supplierId);
+          await db.prepare(`
+            INSERT INTO supplier_history (id, supplier_id, type, amount, description, payment_method)
+            VALUES (?, ?, 'PAYMENT', ?, ?, 'RETURN')
+          `).run(uuidv4(), supplierId, costAmount, `Returned to Supplier: ${product.name} (${adjQty} units @ ${unitCost})`);
+        }
+
+        notifInfo = { name: product.name, newQty, minStock: product.min_stock || 5, isArchived: Boolean(product.is_archived) };
+        logDetails = `Stock ${type}: ${product.name} (${adjQty} unités)${supplierId ? ' via Fournisseur' : ''}`;
+      });
+
+      if (notifInfo) {
+        if ((notifInfo as any).newQty <= (notifInfo as any).minStock && !(notifInfo as any).isArchived) {
+          await createNotification('STOCK', 'تنبيه مخزون منخفض / Low Stock Alert', 
+            `${(notifInfo as any).name}: Current quantity is ${(notifInfo as any).newQty}`);
+        } else {
+          await resolveStockNotification((notifInfo as any).name);
         }
       }
 
-      await db.prepare(`
-        INSERT INTO stock_movements (id, product_id, product_name, type, quantity, reason, actor, cost_price)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(movementId, id, product.name, type, quantity, reason, actor, unitCost);
-
-      // Check for low stock alert or resolution
-      if (newQty <= (product.min_stock || 5) && !product.is_archived) {
-        await createNotification('STOCK', 'تنبيه مخزون منخفض / Low Stock Alert', 
-          `${product.name}: Current quantity is ${newQty}`);
-      } else {
-        await resolveStockNotification(product.name);
-      }
-
-      // If stock in and supplier provided, update supplier debt
-      if (type === 'in' && supplierId && costAmount > 0) {
-        await db.prepare('UPDATE suppliers SET debt = debt + ? WHERE id = ?').run(costAmount, supplierId);
-        
-        await db.prepare(`
-          INSERT INTO supplier_history (id, supplier_id, type, amount, description)
-          VALUES (?, ?, 'CHARGE', ?, ?)
-        `).run(uuidv4(), supplierId, costAmount, `Stock Refill: ${product.name} (${quantity} units @ ${unitCost})`);
-      } else if (type === 'out' && supplierId && costAmount > 0) {
-        // As requested by user, deduct debt when items are returned to supplier
-        await db.prepare('UPDATE suppliers SET debt = debt - ? WHERE id = ?').run(costAmount, supplierId);
-        
-        await db.prepare(`
-          INSERT INTO supplier_history (id, supplier_id, type, amount, description)
-          VALUES (?, ?, 'PAYMENT', ?, ?)
-        `).run(uuidv4(), supplierId, costAmount, `Returned to Supplier: ${product.name} (${quantity} units @ ${unitCost})`);
-      }
-
-      logActivity(req, 'STOCK', 'update', `Stock ${type}: ${product.name} (${quantity} unités)${supplierId ? ' via Fournisseur' : ''}`, actor || 'system', actor || 'System');
-    };
-
-    try {
-      await transaction();
+      logActivity(req, 'STOCK', 'update', logDetails);
       res.json({ status: "success" });
-    } catch (error) {
-      res.status(500).json({ status: "error", message: error.message });
+    } catch (error: any) {
+      const code = error?.statusCode || 500;
+      res.status(code).json({ status: "error", message: code < 500 ? error.message : safeErrorMessage(error) });
     }
   });
 
   // --- Categories API ---
 
-  app.post("/api/categories", validate(schemas.categorySchema), async (req, res) => {
+  app.post("/api/categories", requirePermission('editStock', 'stock'), validate(schemas.categorySchema), async (req, res) => {
     const { name } = req.body;
     const id = uuidv4();
     try {
       await db.prepare('INSERT INTO categories (id, name) VALUES (?, ?)').run(id, name);
-      logActivity(req, 'CATEGORY', 'create', `Catégorie créée : ${name}`, 'system', 'System');
+      logActivity(req, 'CATEGORY', 'create', `Catégorie créée : ${name}`);
       res.json({ status: "success", id });
-    } catch (error) {
-      res.status(500).json({ status: "error", message: error.message });
+    } catch (error: any) {
+      res.status(500).json({ status: "error", message: safeErrorMessage(error) });
     }
   });
 
-  app.delete("/api/categories/:id", async (req, res) => {
+  app.delete("/api/categories/:id", requireAdmin, async (req, res) => {
     try {
       await db.prepare('DELETE FROM categories WHERE id = ?').run(req.params.id);
+      logActivity(req, 'CATEGORY', 'delete', `Catégorie supprimée : ${req.params.id}`);
       res.json({ status: "success" });
-    } catch (error) {
-      res.status(500).json({ status: "error", message: error.message });
+    } catch (error: any) {
+      res.status(500).json({ status: "error", message: safeErrorMessage(error) });
     }
   });
 
   // --- Customers API ---
   app.get("/api/customers", async (req, res) => {
-    if (!req.query.page) {
+    try {
+      const canSeeProfits = hasPermission(req, 'profits');
+      const stripProfit = (rows: any[]) =>
+        canSeeProfits ? rows : rows.map((r) => ({ ...r, totalProfit: 0 }));
+
+      if (!req.query.page) {
+        const customers = await db.prepare(`
+          SELECT c.*, 
+            COALESCE((SELECT SUM(s.total) FROM sales s WHERE s.customer_id = c.id), 0) - COALESCE((SELECT SUM(cr.total_refund) FROM customer_returns cr WHERE cr.customer_id = c.id), 0) as total_spent, 
+            COALESCE((SELECT SUM((si.price - COALESCE(si.cost_price, p.cost_price, si.price)) * si.qty) FROM sale_items si JOIN sales s ON si.sale_id = s.id LEFT JOIN products p ON si.product_id = p.id WHERE s.customer_id = c.id), 0) 
+              - COALESCE((SELECT SUM(s2.discount) FROM sales s2 WHERE s2.customer_id = c.id), 0) 
+              - COALESCE((SELECT SUM(cr.profit_loss) FROM customer_returns cr WHERE cr.customer_id = c.id), 0) as total_profit 
+          FROM customers c 
+          ORDER BY total_spent DESC, name ASC
+        `).all();
+        return res.json(stripProfit(toCamel(customers)));
+      }
+      const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
+      const limit = Math.min(200, Math.max(1, parseInt(req.query.limit as string, 10) || 50));
+      const total = parseInt((await db.prepare('SELECT COUNT(*) as count FROM customers').get() as any).count, 10) || 0;
       const customers = await db.prepare(`
         SELECT c.*, 
           COALESCE((SELECT SUM(s.total) FROM sales s WHERE s.customer_id = c.id), 0) - COALESCE((SELECT SUM(cr.total_refund) FROM customer_returns cr WHERE cr.customer_id = c.id), 0) as total_spent, 
@@ -1412,48 +1680,48 @@ async function startServer() {
             - COALESCE((SELECT SUM(s2.discount) FROM sales s2 WHERE s2.customer_id = c.id), 0) 
             - COALESCE((SELECT SUM(cr.profit_loss) FROM customer_returns cr WHERE cr.customer_id = c.id), 0) as total_profit 
         FROM customers c 
-        ORDER BY total_spent DESC, name ASC
-      `).all();
-      return res.json(toCamel(customers));
+        ORDER BY total_spent DESC, name ASC 
+        LIMIT ? OFFSET ?
+      `).all(limit, (page - 1) * limit);
+      res.json({ data: stripProfit(toCamel(customers)), total, page, limit });
+    } catch (error: any) {
+      res.status(500).json({ status: "error", message: safeErrorMessage(error) });
     }
-    const page = parseInt(req.query.page as string) || 1;
-    const limit = parseInt(req.query.limit as string) || 50;
-    const total = (await db.prepare('SELECT COUNT(*) as count FROM customers').get() as any).count;
-    const customers = await db.prepare(`
-      SELECT c.*, 
-        COALESCE((SELECT SUM(s.total) FROM sales s WHERE s.customer_id = c.id), 0) - COALESCE((SELECT SUM(cr.total_refund) FROM customer_returns cr WHERE cr.customer_id = c.id), 0) as total_spent, 
-        COALESCE((SELECT SUM((si.price - COALESCE(si.cost_price, p.cost_price, si.price)) * si.qty) FROM sale_items si JOIN sales s ON si.sale_id = s.id LEFT JOIN products p ON si.product_id = p.id WHERE s.customer_id = c.id), 0) 
-          - COALESCE((SELECT SUM(s2.discount) FROM sales s2 WHERE s2.customer_id = c.id), 0) 
-          - COALESCE((SELECT SUM(cr.profit_loss) FROM customer_returns cr WHERE cr.customer_id = c.id), 0) as total_profit 
-      FROM customers c 
-      ORDER BY total_spent DESC, name ASC 
-      LIMIT ? OFFSET ?
-    `).all(limit, (page - 1) * limit);
-    res.json({ data: toCamel(customers), total, page, limit });
   });
 
-  app.post("/api/customers", validate(schemas.customerSchema), async (req, res) => {
+  app.post("/api/customers", requirePermission('customers'), validate(schemas.customerSchema), async (req, res) => {
     const { name, email, phone, address, debt, due_date, dueDate } = req.body;
     const finalDueDate = due_date || dueDate || null;
+    const initialDebt = round2(debt || 0);
     const id = uuidv4();
     try {
-      await db.prepare('INSERT INTO customers (id, name, email, phone, address, debt, due_date) VALUES (?, ?, ?, ?, ?, ?, ?)').run(id, name, email || '', phone || '', address || '', debt || 0, finalDueDate);
-      if (debt && Number(debt) !== 0) {
-        await db.prepare("INSERT INTO customer_history (id, customer_id, type, amount, description) VALUES (?, ?, 'DEBT', ?, 'Solde initial / Dette d ouverture')").run(uuidv4(), id, Number(debt));
-      }
-      logActivity(req, 'CUSTOMER', 'create', `Client ajouté : ${name} (Dette initiale : ${debt || 0})`, 'system', 'System');
+      await db.transaction(async () => {
+        await db.prepare('INSERT INTO customers (id, name, email, phone, address, debt, due_date) VALUES (?, ?, ?, ?, ?, ?, ?)')
+          .run(id, name, email || '', phone || '', address || '', initialDebt, finalDueDate);
+        if (Math.abs(initialDebt) > 0.001) {
+          await db.prepare(
+            "INSERT INTO customer_history (id, customer_id, type, amount, description, payment_method) VALUES (?, ?, 'DEBT', ?, 'Solde initial / Dette d ouverture', 'CREDIT')"
+          ).run(uuidv4(), id, initialDebt);
+        }
+      });
+      logActivity(req, 'CUSTOMER', 'create', `Client ajouté : ${name} (Dette initiale : ${initialDebt})`);
       res.json({ status: "success", id });
     } catch (error: any) {
-      res.status(500).json({ status: "error", message: error.message });
+      res.status(500).json({ status: "error", message: safeErrorMessage(error) });
     }
   });
 
-  app.post("/api/customers/:id/payment", async (req, res) => {
+  app.post("/api/customers/:id/payment", requirePermission('customers'), validate(schemas.paymentSchema), async (req, res) => {
     const { id } = req.params;
-    const { amount, payment_method, check_number, check_due_date, check_owner } = req.body;
+    const amount = round2(req.body.amount);
+    const paymentMethod = (req.body.payment_method || req.body.paymentMethod || 'cash').trim().toLowerCase();
+    const checkNumber = req.body.check_number || req.body.checkNumber || null;
+    const checkDueDate = req.body.check_due_date || req.body.checkDueDate || null;
+    const checkOwner = req.body.check_owner || req.body.checkOwner || null;
+    const caller = (req as any).user;
     
     // In-memory debounce check (5 seconds)
-    const reqKey = `cust_pay_${id}_${amount}_${payment_method || 'CASH'}_${check_number || ''}`;
+    const reqKey = `cust_pay_${id}_${amount}_${paymentMethod}_${checkNumber || ''}`;
     if (isDuplicateTransactionRequest(reqKey, 5000)) {
       console.warn(`[Anti-Duplicate] Duplicate customer payment blocked in-memory: customer ${id}, amount ${amount}`);
       return res.json({ status: "success", duplicateIgnored: true });
@@ -1477,74 +1745,88 @@ async function startServer() {
     }
 
     const paymentId = uuidv4();
-    
-    const transaction = async () => {
-      const customer = (await db.prepare('SELECT name FROM customers WHERE id = ?').get(id)) as any;
-      await db.prepare('UPDATE customers SET debt = debt - ? WHERE id = ?').run(amount, id);
-      await db.prepare(`
-        INSERT INTO customer_history (id, customer_id, type, amount, description, payment_method, check_number, check_due_date, check_owner)
-        VALUES (?, ?, 'PAYMENT', ?, 'Payment Received', ?, ?, ?, ?)
-      `).run(paymentId, id, amount, payment_method || 'CASH', check_number || null, check_due_date || null, check_owner || null);
-      
-      await db.prepare(`
-        INSERT INTO payments (id, customer_id, amount, date, payment_method, check_number, check_due_date, check_owner)
-        VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?, ?)
-      `).run(paymentId, id, amount, payment_method || 'CASH', check_number || null, check_due_date || null, check_owner || null);
-
-      logActivity(req, 'PAYMENT', 'create', `Paiement de ${amount} de ${customer?.name || 'Client'} (${payment_method || 'ESPÈCES'})`, 'system', 'System');
-    };
 
     try {
+      let customerName = 'Client';
       await db.transaction(async () => {
-        await transaction();
+        const customer = (await db.prepare('SELECT name FROM customers WHERE id = ? FOR UPDATE').get(id)) as any;
+        if (!customer) {
+          throw Object.assign(new Error("Client non trouvé"), { statusCode: 404 });
+        }
+        customerName = customer.name;
+        await db.prepare('UPDATE customers SET debt = debt - ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(amount, id);
+        await db.prepare(`
+          INSERT INTO customer_history (id, customer_id, type, amount, description, payment_method, check_number, check_due_date, check_owner)
+          VALUES (?, ?, 'PAYMENT', ?, 'Payment Received', ?, ?, ?, ?)
+        `).run(paymentId, id, amount, paymentMethod, checkNumber, checkDueDate, checkOwner);
+        
+        await db.prepare(`
+          INSERT INTO payments (id, customer_id, amount, staff_id, date, payment_method, check_number, check_due_date, check_owner)
+          VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?, ?)
+        `).run(paymentId, id, amount, caller?.userId || null, paymentMethod, checkNumber, checkDueDate, checkOwner);
       });
+
+      logActivity(req, 'PAYMENT', 'create', `Paiement de ${amount} de ${customerName} (${paymentMethod.toUpperCase()})`);
       res.json({ status: "success" });
     } catch (error: any) {
-      res.status(500).json({ status: "error", message: error.message });
+      const code = error?.statusCode || 500;
+      res.status(code).json({ status: "error", message: code < 500 ? error.message : safeErrorMessage(error) });
     }
   });
 
-  app.post("/api/customers/:id/charge", async (req, res) => {
+  app.post("/api/customers/:id/charge", requirePermission('customers'), validate(schemas.chargeSchema), async (req, res) => {
     const { id } = req.params;
-    const { amount, description } = req.body;
+    const amount = round2(req.body.amount);
+    const description = req.body.description || 'Manual Charge';
     
-    // In-memory debounce check (5 seconds)
-    const reqKey = `cust_charge_${id}_${amount}_${description || ''}`;
+    const reqKey = `cust_charge_${id}_${amount}_${description}`;
     if (isDuplicateTransactionRequest(reqKey, 5000)) {
       console.warn(`[Anti-Duplicate] Duplicate customer charge blocked in-memory: customer ${id}, amount ${amount}`);
       return res.json({ status: "success", duplicateIgnored: true });
     }
 
     const chargeId = uuidv4();
-    
-    const transaction = async () => {
-      await db.prepare('UPDATE customers SET debt = debt + ? WHERE id = ?').run(amount, id);
-      await db.prepare(`
-        INSERT INTO customer_history (id, customer_id, type, amount, description)
-        VALUES (?, ?, 'DEBT', ?, ?)
-      `).run(chargeId, id, amount, description || 'Manual Charge');
-    };
 
     try {
-      await transaction();
+      let customerName = 'Client';
+      await db.transaction(async () => {
+        const customer = await db.prepare('SELECT name FROM customers WHERE id = ? FOR UPDATE').get(id) as any;
+        if (!customer) {
+          throw Object.assign(new Error("Client non trouvé"), { statusCode: 404 });
+        }
+        customerName = customer.name;
+        await db.prepare('UPDATE customers SET debt = debt + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(amount, id);
+        await db.prepare(`
+          INSERT INTO customer_history (id, customer_id, type, amount, description, payment_method)
+          VALUES (?, ?, 'DEBT', ?, ?, 'CREDIT')
+        `).run(chargeId, id, amount, description);
+      });
+
+      logActivity(req, 'CUSTOMER', 'update', `Charge / Dette ajoutée de ${amount} DH pour ${customerName} (${description})`);
       res.json({ status: "success" });
     } catch (error: any) {
-      res.status(500).json({ status: "error", message: error.message });
+      const code = error?.statusCode || 500;
+      res.status(code).json({ status: "error", message: code < 500 ? error.message : safeErrorMessage(error) });
     }
   });
 
-  app.post("/api/customers/:id/return", async (req, res) => {
+  app.post("/api/customers/:id/return", requirePermission('customers'), validate(schemas.customerReturnSchema), async (req, res) => {
     const { id } = req.params;
-    const { productId, qty, price, action, description, actor } = req.body;
+    const { productId, qty, price, description } = req.body;
+    // Walking customers are ALWAYS cash refunds (never debt)
+    const action = id === 'walking' ? 'cash' : (req.body.action || 'debt');
+    const caller = (req as any).user;
+    const verifiedActor = caller?.userId || caller?.username || 'system';
+    const numQty = round3(qty);
+    const numPrice = round2(price);
+    const totalValue = round2(numQty * numPrice);
     
-    // In-memory debounce check (5 seconds)
-    const reqKey = `cust_ret_${id}_${productId}_${qty}_${price}_${action || 'debt'}`;
+    const reqKey = `cust_ret_${id}_${productId}_${numQty}_${numPrice}_${action}`;
     if (isDuplicateTransactionRequest(reqKey, 5000)) {
       console.warn(`[Anti-Duplicate] Duplicate customer return blocked in-memory`);
       return res.json({ status: "success", duplicateIgnored: true });
     }
 
-    // Database duplicate check (within last 5 seconds)
     try {
       const recentDuplicate = await db.prepare(`
         SELECT id FROM customer_returns 
@@ -1553,7 +1835,7 @@ async function startServer() {
           AND ABS(qty - ?) < 0.001
           AND ABS(total_refund - ?) < 0.01 
           AND date >= NOW() - INTERVAL '5 seconds'
-      `).get(id === 'walking' ? null : id, id, productId, Number(qty), Number(qty) * Number(price));
+      `).get(id === 'walking' ? null : id, id, productId, numQty, totalValue);
 
       if (recentDuplicate) {
         console.warn(`[Anti-Duplicate] Duplicate customer return blocked via DB check`);
@@ -1565,85 +1847,103 @@ async function startServer() {
 
     const returnId = uuidv4();
     const movementId = uuidv4();
-    
-    const transaction = async () => {
-      let customerName = "Client de passage / زبون عابر";
-      
-      if (id !== 'walking') {
-        const customer = (await db.prepare('SELECT name FROM customers WHERE id = ?').get(id)) as any;
-        if (!customer) throw new Error("Customer not found");
-        customerName = customer.name;
-      }
-      
-      const product = (await db.prepare('SELECT name, cost_price FROM products WHERE id = ?').get(productId)) as any;
-      if (!product) throw new Error("Product not found");
-
-      const numQty = Number(qty);
-      const numPrice = Number(price);
-      const totalValue = numQty * numPrice;
-      const costPrice = Number(product.cost_price || 0);
-      const profitLoss = (numPrice - costPrice) * numQty;
-
-      // 1. Put products back into stock
-      await db.prepare('UPDATE products SET qty = qty + ? WHERE id = ?').run(numQty, productId);
-
-      // 2. Log stock movement
-      await db.prepare(`
-        INSERT INTO stock_movements (id, product_id, product_name, type, quantity, reason, timestamp, actor, cost_price)
-        VALUES (?, ?, ?, 'IN', ?, ?, CURRENT_TIMESTAMP, ?, ?)
-      `).run(movementId, productId, product.name, numQty, `Customer Return: ${customerName}`, actor || 'System', costPrice);
-
-      // 3. Record in customer_returns for accurate deduction from profits & sales
-      await db.prepare(`
-        INSERT INTO customer_returns (id, customer_id, customer_name, product_id, product_name, qty, price, cost_price, total_refund, profit_loss, action, description, actor)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        returnId,
-        id === 'walking' ? null : id,
-        customerName,
-        productId,
-        product.name,
-        numQty,
-        numPrice,
-        costPrice,
-        totalValue,
-        profitLoss,
-        action || 'debt',
-        description || '',
-        actor || 'System'
-      );
-
-      // 4. Update Customer Debt if action is 'debt' (only if not a walking customer)
-      if (action === 'debt' && id !== 'walking') {
-        await db.prepare('UPDATE customers SET debt = debt - ? WHERE id = ?').run(totalValue, id);
-        
-        // Log in customer history as a reduction of debt (type PAYMENT)
-        await db.prepare(`
-          INSERT INTO customer_history (id, customer_id, type, amount, description, payment_method)
-          VALUES (?, ?, 'PAYMENT', ?, ?, 'CASH')
-        `).run(uuidv4(), id, totalValue, `Retour: ${numQty} x ${product.name} (${description || 'Non spécifié'})`);
-      } else if (id !== 'walking') {
-        // If cash refund for a registered customer, debt remains the same, log with 0 value to show record of transaction
-        await db.prepare(`
-          INSERT INTO customer_history (id, customer_id, type, amount, description, payment_method)
-          VALUES (?, ?, 'PAYMENT', 0, ?, 'CASH')
-        `).run(uuidv4(), id, `Retour Cash: ${numQty} x ${product.name} (Remboursé ${totalValue} DH)`);
-      }
-
-      logActivity(req, 'RETURN', 'create', `Retour de ${numQty}x ${product.name} par ${customerName} (Valeur : ${totalValue} DH, Marge déduite : ${profitLoss} DH)`, actor || 'system', 'System');
-    };
 
     try {
-      await transaction();
+      let logDetails = '';
+      await db.transaction(async () => {
+        let customerName = "Client de passage / زبون عابر";
+        
+        if (id !== 'walking') {
+          const customer = (await db.prepare('SELECT name FROM customers WHERE id = ? FOR UPDATE').get(id)) as any;
+          if (!customer) throw Object.assign(new Error("Client non trouvé"), { statusCode: 404 });
+          customerName = customer.name;
+        }
+        
+        const product = (await db.prepare('SELECT name, cost_price, supplier, supplier_id FROM products WHERE id = ? FOR UPDATE').get(productId)) as any;
+        if (!product) throw Object.assign(new Error("Produit introuvable"), { statusCode: 404 });
+
+        // Prefer historical cost_price from this customer's latest sale of this product; fallback to current product WAC
+        let historicalCost: number | null = null;
+        if (id !== 'walking') {
+          const lastSaleItem = await db.prepare(`
+            SELECT si.cost_price
+            FROM sale_items si
+            JOIN sales s ON si.sale_id = s.id
+            WHERE s.customer_id = ? AND si.product_id = ? AND si.cost_price IS NOT NULL
+            ORDER BY s.date DESC
+            LIMIT 1
+          `).get(id, productId) as any;
+          if (lastSaleItem && lastSaleItem.cost_price !== null && lastSaleItem.cost_price !== undefined) {
+            historicalCost = Number(lastSaleItem.cost_price);
+          }
+        }
+        const costPrice = round2(historicalCost !== null ? historicalCost : Number(product.cost_price || 0));
+        const profitLoss = round2((numPrice - costPrice) * numQty);
+
+        // 1. Put products back into stock AND restore a FIFO lot so reselling never has 0 COGS
+        await db.prepare('UPDATE products SET qty = qty + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(numQty, productId);
+        await db.prepare(`
+          INSERT INTO product_lots (id, product_id, qty, cost_price, supplier, supplier_id)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run(uuidv4(), productId, numQty, costPrice, product.supplier || null, product.supplier_id || null);
+        await syncProductWac(productId);
+
+        // 2. Log stock movement
+        await db.prepare(`
+          INSERT INTO stock_movements (id, product_id, product_name, type, quantity, reason, timestamp, actor, cost_price)
+          VALUES (?, ?, ?, 'IN', ?, ?, CURRENT_TIMESTAMP, ?, ?)
+        `).run(movementId, productId, product.name, numQty, `Customer Return: ${customerName}`, verifiedActor, costPrice);
+
+        // 3. Record in customer_returns for accurate deduction from profits & sales
+        await db.prepare(`
+          INSERT INTO customer_returns (id, customer_id, customer_name, product_id, product_name, qty, price, cost_price, total_refund, profit_loss, action, description, actor)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          returnId,
+          id === 'walking' ? null : id,
+          customerName,
+          productId,
+          product.name,
+          numQty,
+          numPrice,
+          costPrice,
+          totalValue,
+          profitLoss,
+          action,
+          description || '',
+          verifiedActor
+        );
+
+        // 4. Update Customer Debt if action is 'debt' (only if not a walking customer)
+        if (action === 'debt' && id !== 'walking') {
+          await db.prepare('UPDATE customers SET debt = debt - ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(totalValue, id);
+          
+          await db.prepare(`
+            INSERT INTO customer_history (id, customer_id, type, amount, description, payment_method)
+            VALUES (?, ?, 'PAYMENT', ?, ?, 'RETURN')
+          `).run(uuidv4(), id, totalValue, `Retour: ${numQty} x ${product.name} (${description || 'Non spécifié'})`);
+        } else if (id !== 'walking') {
+          await db.prepare(`
+            INSERT INTO customer_history (id, customer_id, type, amount, description, payment_method)
+            VALUES (?, ?, 'PAYMENT', 0, ?, 'RETURN')
+          `).run(uuidv4(), id, `Retour Cash: ${numQty} x ${product.name} (Remboursé ${totalValue} DH)`);
+        }
+
+        logDetails = `Retour de ${numQty}x ${product.name} par ${customerName} (Valeur : ${totalValue} DH, Marge déduite : ${profitLoss} DH)`;
+      });
+
+      logActivity(req, 'RETURN', 'create', logDetails);
       res.json({ status: "success" });
     } catch (error: any) {
-      res.status(500).json({ status: "error", message: error.message });
+      const code = error?.statusCode || 500;
+      res.status(code).json({ status: "error", message: code < 500 ? error.message : safeErrorMessage(error) });
     }
   });
 
   app.get("/api/customers/:id/history", async (req, res) => {
     const { id } = req.params;
     try {
+      const canSeeProfits = hasPermission(req, 'profits');
       const history = await db.prepare(`
         SELECT 
           id, 
@@ -1655,9 +1955,13 @@ async function startServer() {
           check_number,
           check_due_date,
           check_owner,
+          check_status,
           NULL as invoice_number,
           0 as discount,
           amount as subtotal,
+          0 as cash_amount,
+          0 as check_amount,
+          0 as debt_amount,
           0 as profit
         FROM customer_history 
         WHERE customer_id = ?
@@ -1672,11 +1976,15 @@ async function startServer() {
           s.date,
           s.payment_method,
           s.check_number,
-          NULL as check_due_date,
+          s.check_due_date,
           s.check_owner,
+          s.check_status,
           s.invoice_number,
           COALESCE(s.discount, 0) as discount,
           COALESCE(s.subtotal, s.total + COALESCE(s.discount, 0)) as subtotal,
+          COALESCE(s.cash_amount, 0) as cash_amount,
+          COALESCE(s.check_amount, 0) as check_amount,
+          COALESCE(s.debt_amount, 0) as debt_amount,
           (
             COALESCE((
               SELECT SUM((si.price - COALESCE(si.cost_price, p.cost_price, si.price)) * si.qty)
@@ -1690,9 +1998,10 @@ async function startServer() {
         
         ORDER BY date DESC
       `).all(id, id);
-      res.json(toCamel(history));
+      const result = toCamel(history).map((row: any) => (canSeeProfits ? row : { ...row, profit: 0 }));
+      res.json(result);
     } catch (e: any) {
-      res.status(500).json({ status: "error", message: e.message });
+      res.status(500).json({ status: "error", message: safeErrorMessage(e) });
     }
   });
 
@@ -1736,235 +2045,341 @@ async function startServer() {
     }
   });
 
-  app.put("/api/customers/:id", async (req, res) => {
+  app.put("/api/customers/:id", requirePermission('customers'), validate(schemas.customerUpdateSchema), async (req, res) => {
     const { id } = req.params;
     const { name, email, phone, address, debt, due_date, dueDate } = req.body;
     const finalDueDate = due_date || dueDate || null;
     try {
-      const oldCustomer = await db.prepare('SELECT * FROM customers WHERE id = ?').get(id) as any;
-      await db.prepare(`
-        UPDATE customers 
-        SET name = ?, email = ?, phone = ?, address = ?, debt = ?, due_date = ?, updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `).run(name, email, phone, address, debt, finalDueDate, id);
-      
       let details = `Client mis à jour : ${name}`;
-      if (oldCustomer) {
-        let changes = [];
-        if (oldCustomer.name != name) changes.push(`Name: ${oldCustomer.name}->${name}`);
-        if (oldCustomer.phone != phone) changes.push(`Phone: ${oldCustomer.phone}->${phone}`);
-        if (oldCustomer.debt != debt) changes.push(`Debt: ${oldCustomer.debt}->${debt}`);
+      await db.transaction(async () => {
+        const oldCustomer = await db.prepare('SELECT * FROM customers WHERE id = ? FOR UPDATE').get(id) as any;
+        if (!oldCustomer) {
+          throw Object.assign(new Error("Client non trouvé"), { statusCode: 404 });
+        }
+
+        // Only admins may manually alter debt directly; omitted debt preserves current balance
+        const currentDebt = Number(oldCustomer.debt || 0);
+        const requestedDebt = debt !== undefined ? round2(debt) : currentDebt;
+        const nextDebt = isAdminUser(req) ? requestedDebt : currentDebt;
+
+        await db.prepare(`
+          UPDATE customers 
+          SET name = ?, email = ?, phone = ?, address = ?, debt = ?, due_date = ?, updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `).run(
+          name,
+          email !== undefined ? (email || '') : (oldCustomer.email || ''),
+          phone !== undefined ? (phone || '') : (oldCustomer.phone || ''),
+          address !== undefined ? (address || '') : (oldCustomer.address || ''),
+          nextDebt,
+          finalDueDate,
+          id
+        );
+
+        const changes: string[] = [];
+        if (oldCustomer.name !== name) changes.push(`Name: ${oldCustomer.name}->${name}`);
+        if ((oldCustomer.phone || '') !== (phone || '')) changes.push(`Phone: ${oldCustomer.phone || ''}->${phone || ''}`);
+        const debtDiff = round2(nextDebt - currentDebt);
+        if (Math.abs(debtDiff) > 0.005) {
+          changes.push(`Debt: ${currentDebt}->${nextDebt}`);
+          await db.prepare(`
+            INSERT INTO customer_history (id, customer_id, type, amount, description, payment_method)
+            VALUES (?, ?, ?, ?, 'Ajustement manuel du solde', 'ADJUSTMENT')
+          `).run(uuidv4(), id, debtDiff > 0 ? 'DEBT' : 'PAYMENT', Math.abs(debtDiff));
+        }
         if (changes.length > 0) details += ` | Changes: ${changes.join(', ')}`;
-      }
-      logActivity(req, 'CUSTOMER', 'update', details, 'system', 'System');
+      });
+
+      logActivity(req, 'CUSTOMER', 'update', details);
       res.json({ status: "success" });
-    } catch (error) {
-      res.status(500).json({ status: "error", message: error.message });
+    } catch (error: any) {
+      const code = error?.statusCode || 500;
+      res.status(code).json({ status: "error", message: code < 500 ? error.message : safeErrorMessage(error) });
     }
   });
 
-  app.delete("/api/customers/:id", async (req, res) => {
+  app.delete("/api/customers/:id", requireAdmin, async (req, res) => {
     const { id } = req.params;
     try {
-      const customer = await db.prepare('SELECT * FROM customers WHERE id = ?').get(id) as any;
-      if (!customer) {
-        return res.status(404).json({ status: "error", message: "Client non trouvé" });
-      }
+      let deletedName = '';
+      await db.transaction(async () => {
+        const customer = await db.prepare('SELECT * FROM customers WHERE id = ? FOR UPDATE').get(id) as any;
+        if (!customer) {
+          throw Object.assign(new Error("Client non trouvé"), { statusCode: 404 });
+        }
 
-      // 1. Check debt
-      if (customer.debt && Math.abs(Number(customer.debt)) > 0.001) {
-        return res.status(400).json({ 
-          status: "error", 
-          message: "Impossible de supprimer ce client car il possède un solde / dette enregistré(e)." 
-        });
-      }
+        if (customer.debt && Math.abs(Number(customer.debt)) > 0.005) {
+          throw Object.assign(new Error("Impossible de supprimer ce client car il possède un solde / dette enregistré(e)."), { statusCode: 400 });
+        }
 
-      // 2. Check sales
-      const salesCount = ((await db.prepare('SELECT COUNT(*) as count FROM sales WHERE customer_id = ?').get(id)) as any)?.count || 0;
-      if (Number(salesCount) > 0) {
-        return res.status(400).json({ 
-          status: "error", 
-          message: "Impossible de supprimer ce client car il possède des factures de vente enregistrées." 
-        });
-      }
+        const salesCount = Number(((await db.prepare('SELECT COUNT(*) as count FROM sales WHERE customer_id = ?').get(id)) as any)?.count || 0);
+        if (salesCount > 0) {
+          throw Object.assign(new Error("Impossible de supprimer ce client car il possède des factures de vente enregistrées."), { statusCode: 400 });
+        }
 
-      // 3. Check payments
-      const paymentsCount = ((await db.prepare('SELECT COUNT(*) as count FROM payments WHERE customer_id = ?').get(id)) as any)?.count || 0;
-      if (Number(paymentsCount) > 0) {
-        return res.status(400).json({ 
-          status: "error", 
-          message: "Impossible de supprimer ce client car il possède des paiements enregistrés." 
-        });
-      }
+        const paymentsCount = Number(((await db.prepare('SELECT COUNT(*) as count FROM payments WHERE customer_id = ?').get(id)) as any)?.count || 0);
+        if (paymentsCount > 0) {
+          throw Object.assign(new Error("Impossible de supprimer ce client car il possède des paiements enregistrés."), { statusCode: 400 });
+        }
 
-      // 4. Check history
-      const historyCount = ((await db.prepare('SELECT COUNT(*) as count FROM customer_history WHERE customer_id = ?').get(id)) as any)?.count || 0;
-      if (Number(historyCount) > 0) {
-        return res.status(400).json({ 
-          status: "error", 
-          message: "Impossible de supprimer ce client car il possède un historique de transactions enregistré." 
-        });
-      }
+        const historyCount = Number(((await db.prepare('SELECT COUNT(*) as count FROM customer_history WHERE customer_id = ?').get(id)) as any)?.count || 0);
+        if (historyCount > 0) {
+          throw Object.assign(new Error("Impossible de supprimer ce client car il possède un historique de transactions enregistré."), { statusCode: 400 });
+        }
 
-      // 5. Check returns
-      const returnsCount = ((await db.prepare('SELECT COUNT(*) as count FROM customer_returns WHERE customer_id = ?').get(id)) as any)?.count || 0;
-      if (Number(returnsCount) > 0) {
-        return res.status(400).json({ 
-          status: "error", 
-          message: "Impossible de supprimer ce client car il possède des retours enregistrés." 
-        });
-      }
+        const returnsCount = Number(((await db.prepare('SELECT COUNT(*) as count FROM customer_returns WHERE customer_id = ?').get(id)) as any)?.count || 0);
+        if (returnsCount > 0) {
+          throw Object.assign(new Error("Impossible de supprimer ce client car il possède des retours enregistrés."), { statusCode: 400 });
+        }
 
-      // Clean up any draft sales
-      await db.prepare('DELETE FROM draft_sales WHERE customer_id = ?').run(id);
+        await db.prepare('DELETE FROM draft_sales WHERE customer_id = ?').run(id);
+        await db.prepare('DELETE FROM customers WHERE id = ?').run(id);
+        deletedName = customer.name;
+      });
 
-      // Delete customer
-      await db.prepare('DELETE FROM customers WHERE id = ?').run(id);
-
-      logActivity(req, 'CUSTOMER', 'delete', `Client supprimé : ${customer.name}`, 'system', 'System');
+      logActivity(req, 'CUSTOMER', 'delete', `Client supprimé : ${deletedName}`);
       res.json({ status: "success", message: "Client supprimé avec succès" });
     } catch (error: any) {
-      res.status(500).json({ status: "error", message: error.message });
+      const code = error?.statusCode || 500;
+      res.status(code).json({ status: "error", message: code < 500 ? error.message : safeErrorMessage(error) });
     }
   });
 
   // --- Suppliers API ---
   app.get("/api/suppliers", async (req, res) => {
-    const suppliers = await db.prepare(`
-      SELECT s.*, 
-             (SELECT COALESCE(SUM(qty * cost_price), 0) FROM products WHERE supplier_id = s.id AND qty > 0) as stock_value,
-             (SELECT COALESCE(SUM(sm.quantity * sm.cost_price), 0) FROM stock_movements sm JOIN products p ON sm.product_id = p.id WHERE p.supplier_id = s.id AND sm.type = 'sale') as sold_value,
-             (SELECT COALESCE(SUM((si.price - COALESCE(si.cost_price, p.cost_price, si.price)) * si.qty), 0) FROM sale_items si JOIN products p ON si.product_id = p.id WHERE p.supplier_id = s.id) as profit
-      FROM suppliers s
-    `).all();
-    res.json(toCamel(suppliers));
+    try {
+      const canSeeDebt = hasPermission(req, 'viewSupplierDebtAmount');
+      const canSeeProfits = hasPermission(req, 'profits');
+      const suppliers = await db.prepare(`
+        SELECT s.*,
+          COALESCE(
+            (SELECT SUM(pl.qty * pl.cost_price) FROM product_lots pl JOIN products p ON pl.product_id = p.id WHERE COALESCE(pl.supplier_id, p.supplier_id) = s.id AND pl.qty > 0 AND COALESCE(p.is_archived, FALSE) = FALSE),
+            (SELECT COALESCE(SUM(qty * cost_price), 0) FROM products WHERE supplier_id = s.id AND qty > 0 AND COALESCE(is_archived, FALSE) = FALSE)
+          ) as stock_value,
+          GREATEST(0,
+            COALESCE((SELECT SUM(si.qty * COALESCE(si.cost_price, p.cost_price, 0)) FROM sale_items si JOIN products p ON si.product_id = p.id WHERE p.supplier_id = s.id), 0)
+            - COALESCE((SELECT SUM(cr.qty * COALESCE(cr.cost_price, 0)) FROM customer_returns cr JOIN products p ON cr.product_id = p.id WHERE p.supplier_id = s.id), 0)
+          ) as sold_value,
+          (
+            COALESCE((SELECT SUM((si.price - COALESCE(si.cost_price, p.cost_price, si.price)) * si.qty) FROM sale_items si JOIN products p ON si.product_id = p.id WHERE p.supplier_id = s.id), 0)
+            - COALESCE((SELECT SUM(cr.profit_loss) FROM customer_returns cr JOIN products p ON cr.product_id = p.id WHERE p.supplier_id = s.id), 0)
+          ) as profit
+        FROM suppliers s
+      `).all();
+
+      const sanitized = toCamel(suppliers).map((s: any) => ({
+        ...s,
+        debt: canSeeDebt ? Number(s.debt || 0) : 0,
+        stockValue: canSeeDebt ? Number(s.stockValue || 0) : 0,
+        soldValue: canSeeDebt ? Number(s.soldValue || 0) : 0,
+        profit: canSeeProfits ? Number(s.profit || 0) : 0,
+      }));
+      res.json(sanitized);
+    } catch (error: any) {
+      res.status(500).json({ status: "error", message: safeErrorMessage(error) });
+    }
   });
 
-  app.post("/api/suppliers", validate(schemas.supplierSchema), async (req, res) => {
+  app.post("/api/suppliers", requirePermission('supplierDebt', 'editStock'), validate(schemas.supplierSchema), async (req, res) => {
     const { name, email, phone, address, debt, due_date, dueDate } = req.body;
     const finalDueDate = due_date || dueDate || null;
+    const initialDebt = round2(debt || 0);
 
-    // Check for existing supplier with the same name (case-insensitive)
-    const existingSupplier = await db.prepare('SELECT id FROM suppliers WHERE LOWER(name) = LOWER(?)').get(name);
-    if (existingSupplier) {
-      return res.status(400).json({ status: "error", message: "A supplier with this name already exists / هذا المورد مسجل مسبقاً" });
-    }
-
-    const id = uuidv4();
     try {
-      await db.prepare('INSERT INTO suppliers (id, name, email, phone, address, debt, due_date) VALUES (?, ?, ?, ?, ?, ?, ?)').run(id, name, email || '', phone || '', address || '', debt || 0, finalDueDate);
-      logActivity(req, 'SUPPLIER', 'create', `Fournisseur ajouté : ${name} (Dette initiale : ${debt || 0})`, 'system', 'System');
+      const existingSupplier = await db.prepare('SELECT id FROM suppliers WHERE LOWER(name) = LOWER(?)').get(name);
+      if (existingSupplier) {
+        return res.status(400).json({ status: "error", message: "A supplier with this name already exists / هذا المورد مسجل مسبقاً" });
+      }
+
+      const id = uuidv4();
+      await db.transaction(async () => {
+        await db.prepare('INSERT INTO suppliers (id, name, email, phone, address, debt, due_date) VALUES (?, ?, ?, ?, ?, ?, ?)')
+          .run(id, name, email || '', phone || '', address || '', initialDebt, finalDueDate);
+        if (Math.abs(initialDebt) > 0.001) {
+          await db.prepare(`
+            INSERT INTO supplier_history (id, supplier_id, type, amount, description, payment_method)
+            VALUES (?, ?, 'CHARGE', ?, 'Solde initial / Dette d ouverture', 'CREDIT')
+          `).run(uuidv4(), id, initialDebt);
+        }
+      });
+      logActivity(req, 'SUPPLIER', 'create', `Fournisseur ajouté : ${name} (Dette initiale : ${initialDebt})`);
       res.json({ status: "success", id });
     } catch (error: any) {
-      res.status(500).json({ status: "error", message: error.message });
+      res.status(500).json({ status: "error", message: safeErrorMessage(error) });
     }
   });
 
-  app.put("/api/suppliers/:id", async (req, res) => {
+  app.put("/api/suppliers/:id", requirePermission('supplierDebt'), validate(schemas.supplierUpdateSchema), async (req, res) => {
     const { id } = req.params;
     const { name, email, phone, address, debt, due_date, dueDate } = req.body;
     const finalDueDate = due_date || dueDate || null;
 
-    // Check for existing supplier with the same name (case-insensitive) but different ID
-    const existingSupplier = await db.prepare('SELECT id FROM suppliers WHERE LOWER(name) = LOWER(?) AND id != ?').get(name, id);
-    if (existingSupplier) {
-      return res.status(400).json({ status: "error", message: "A supplier with this name already exists / هذا المورد مسجل مسبقاً" });
-    }
-
     try {
-      const oldSupplier = await db.prepare('SELECT * FROM suppliers WHERE id = ?').get(id) as any;
-      await db.prepare(`
-        UPDATE suppliers 
-        SET name = ?, email = ?, phone = ?, address = ?, debt = ?, due_date = ?, updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `).run(name, email, phone, address, debt, finalDueDate, id);
+      const existingSupplier = await db.prepare('SELECT id FROM suppliers WHERE LOWER(name) = LOWER(?) AND id != ?').get(name, id);
+      if (existingSupplier) {
+        return res.status(400).json({ status: "error", message: "A supplier with this name already exists / هذا المورد مسجل مسبقاً" });
+      }
 
       let details = `Fournisseur mis à jour : ${name}`;
-      if (oldSupplier) {
-        let changes = [];
-        if (oldSupplier.name != name) changes.push(`Name: ${oldSupplier.name}->${name}`);
-        if (oldSupplier.phone != phone) changes.push(`Phone: ${oldSupplier.phone}->${phone}`);
-        if (oldSupplier.debt != debt) {
-          changes.push(`Debt: ${oldSupplier.debt}->${debt}`);
-          const diff = debt - oldSupplier.debt;
+      await db.transaction(async () => {
+        const oldSupplier = await db.prepare('SELECT * FROM suppliers WHERE id = ? FOR UPDATE').get(id) as any;
+        if (!oldSupplier) {
+          throw Object.assign(new Error("Fournisseur introuvable"), { statusCode: 404 });
+        }
+
+        const currentDebt = Number(oldSupplier.debt || 0);
+        const requestedDebt = debt !== undefined ? round2(debt) : currentDebt;
+        const nextDebt = isAdminUser(req) ? requestedDebt : currentDebt;
+
+        await db.prepare(`
+          UPDATE suppliers 
+          SET name = ?, email = ?, phone = ?, address = ?, debt = ?, due_date = ?, updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `).run(
+          name,
+          email !== undefined ? (email || '') : (oldSupplier.email || ''),
+          phone !== undefined ? (phone || '') : (oldSupplier.phone || ''),
+          address !== undefined ? (address || '') : (oldSupplier.address || ''),
+          nextDebt,
+          finalDueDate,
+          id
+        );
+
+        const changes: string[] = [];
+        if (oldSupplier.name !== name) changes.push(`Name: ${oldSupplier.name}->${name}`);
+        if ((oldSupplier.phone || '') !== (phone || '')) changes.push(`Phone: ${oldSupplier.phone || ''}->${phone || ''}`);
+        const diff = round2(nextDebt - currentDebt);
+        if (Math.abs(diff) > 0.005) {
+          changes.push(`Debt: ${currentDebt}->${nextDebt}`);
           await db.prepare(`
-            INSERT INTO supplier_history (id, supplier_id, type, amount, description)
-            VALUES (?, ?, ?, ?, ?)
-          `).run(uuidv4(), id, diff > 0 ? 'CHARGE' : 'PAYMENT', Math.abs(diff), 'Manual Debt Adjustment');
+            INSERT INTO supplier_history (id, supplier_id, type, amount, description, payment_method)
+            VALUES (?, ?, ?, ?, 'Manual Debt Adjustment', 'ADJUSTMENT')
+          `).run(uuidv4(), id, diff > 0 ? 'CHARGE' : 'PAYMENT', Math.abs(diff));
         }
         if (changes.length > 0) details += ` | Changes: ${changes.join(', ')}`;
-      }
-      logActivity(req, 'SUPPLIER', 'update', details, 'system', 'System');
+      });
+
+      logActivity(req, 'SUPPLIER', 'update', details);
       res.json({ status: "success" });
     } catch (error: any) {
-      res.status(500).json({ status: "error", message: error.message });
+      const code = error?.statusCode || 500;
+      res.status(code).json({ status: "error", message: code < 500 ? error.message : safeErrorMessage(error) });
     }
   });
 
-  app.post("/api/suppliers/:id/payment", async (req, res) => {
+  app.delete("/api/suppliers/:id", requireAdmin, async (req, res) => {
     const { id } = req.params;
-    const { amount, payment_method, check_number, check_due_date, check_owner } = req.body;
+    try {
+      let deletedName = '';
+      await db.transaction(async () => {
+        const supplier = await db.prepare('SELECT * FROM suppliers WHERE id = ? FOR UPDATE').get(id) as any;
+        if (!supplier) {
+          throw Object.assign(new Error("Fournisseur introuvable"), { statusCode: 404 });
+        }
+        if (Math.abs(Number(supplier.debt || 0)) > 0.005) {
+          throw Object.assign(new Error("Impossible de supprimer ce fournisseur car il possède un solde enregistré."), { statusCode: 400 });
+        }
+        const prodCount = Number(((await db.prepare('SELECT COUNT(*) as count FROM products WHERE supplier_id = ?').get(id)) as any)?.count || 0);
+        if (prodCount > 0) {
+          throw Object.assign(new Error("Impossible de supprimer ce fournisseur car des produits y sont liés."), { statusCode: 400 });
+        }
+        const histCount = Number(((await db.prepare('SELECT COUNT(*) as count FROM supplier_history WHERE supplier_id = ?').get(id)) as any)?.count || 0);
+        if (histCount > 0) {
+          throw Object.assign(new Error("Impossible de supprimer ce fournisseur car il possède un historique financier."), { statusCode: 400 });
+        }
+        await db.prepare('DELETE FROM suppliers WHERE id = ?').run(id);
+        deletedName = supplier.name;
+      });
+      logActivity(req, 'SUPPLIER', 'delete', `Fournisseur supprimé : ${deletedName}`);
+      res.json({ status: "success" });
+    } catch (error: any) {
+      const code = error?.statusCode || 500;
+      res.status(code).json({ status: "error", message: code < 500 ? error.message : safeErrorMessage(error) });
+    }
+  });
+
+  app.post("/api/suppliers/:id/payment", requirePermission('supplierDebt'), validate(schemas.paymentSchema), async (req, res) => {
+    const { id } = req.params;
+    const amount = round2(req.body.amount);
+    const paymentMethod = (req.body.payment_method || req.body.paymentMethod || 'cash').trim().toLowerCase();
+    const checkNumber = req.body.check_number || req.body.checkNumber || null;
+    const checkDueDate = req.body.check_due_date || req.body.checkDueDate || null;
+    const checkOwner = req.body.check_owner || req.body.checkOwner || null;
     
-    // In-memory debounce check (5 seconds)
-    const reqKey = `supp_pay_${id}_${amount}_${payment_method || 'CASH'}_${check_number || ''}`;
+    const reqKey = `supp_pay_${id}_${amount}_${paymentMethod}_${checkNumber || ''}`;
     if (isDuplicateTransactionRequest(reqKey, 5000)) {
       console.warn(`[Anti-Duplicate] Duplicate supplier payment blocked in-memory: supplier ${id}, amount ${amount}`);
       return res.json({ status: "success", duplicateIgnored: true });
     }
 
     const historyId = uuidv4();
-    
-    const transaction = async () => {
-      const supplier = (await db.prepare('SELECT name FROM suppliers WHERE id = ?').get(id)) as any;
-      await db.prepare('UPDATE suppliers SET debt = debt - ? WHERE id = ?').run(amount, id);
-      await db.prepare(`
-        INSERT INTO supplier_history (id, supplier_id, type, amount, description, payment_method, check_number, check_due_date, check_owner)
-        VALUES (?, ?, 'PAYMENT', ?, 'Payment to Supplier', ?, ?, ?, ?)
-      `).run(historyId, id, amount, payment_method || 'CASH', check_number || null, check_due_date || null, check_owner || null);
-      
-      logActivity(req, 'SUPPLIER_PAYMENT', 'create', `Paiement de ${amount} à ${supplier?.name || 'Fournisseur'} (${payment_method || 'ESPÈCES'})`, 'system', 'System');
-    };
 
     try {
-      await transaction();
+      let supplierName = 'Fournisseur';
+      await db.transaction(async () => {
+        const supplier = (await db.prepare('SELECT name FROM suppliers WHERE id = ? FOR UPDATE').get(id)) as any;
+        if (!supplier) {
+          throw Object.assign(new Error("Fournisseur introuvable"), { statusCode: 404 });
+        }
+        supplierName = supplier.name;
+        await db.prepare('UPDATE suppliers SET debt = debt - ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(amount, id);
+        await db.prepare(`
+          INSERT INTO supplier_history (id, supplier_id, type, amount, description, payment_method, check_number, check_due_date, check_owner)
+          VALUES (?, ?, 'PAYMENT', ?, 'Payment to Supplier', ?, ?, ?, ?)
+        `).run(historyId, id, amount, paymentMethod, checkNumber, checkDueDate, checkOwner);
+      });
+
+      logActivity(req, 'SUPPLIER_PAYMENT', 'create', `Paiement de ${amount} à ${supplierName} (${paymentMethod.toUpperCase()})`);
       res.json({ status: "success" });
     } catch (error: any) {
-      res.status(500).json({ status: "error", message: error.message });
+      const code = error?.statusCode || 500;
+      res.status(code).json({ status: "error", message: code < 500 ? error.message : safeErrorMessage(error) });
     }
   });
 
-  app.post("/api/suppliers/:id/charge", async (req, res) => {
+  app.post("/api/suppliers/:id/charge", requirePermission('supplierDebt'), validate(schemas.chargeSchema), async (req, res) => {
     const { id } = req.params;
-    const { amount, description } = req.body;
+    const amount = round2(req.body.amount);
+    const description = req.body.description || 'New Credit Purchase';
     
-    // In-memory debounce check (5 seconds)
-    const reqKey = `supp_charge_${id}_${amount}_${description || ''}`;
+    const reqKey = `supp_charge_${id}_${amount}_${description}`;
     if (isDuplicateTransactionRequest(reqKey, 5000)) {
       console.warn(`[Anti-Duplicate] Duplicate supplier charge blocked in-memory: supplier ${id}, amount ${amount}`);
       return res.json({ status: "success", duplicateIgnored: true });
     }
 
     const historyId = uuidv4();
-    
-    const transaction = async () => {
-      await db.prepare('UPDATE suppliers SET debt = debt + ? WHERE id = ?').run(amount, id);
-      await db.prepare(`
-        INSERT INTO supplier_history (id, supplier_id, type, amount, description)
-        VALUES (?, ?, 'CHARGE', ?, ?)
-      `).run(historyId, id, amount, description || 'New Credit Purchase');
-    };
 
     try {
-      await transaction();
+      let supplierName = 'Fournisseur';
+      await db.transaction(async () => {
+        const supplier = await db.prepare('SELECT name FROM suppliers WHERE id = ? FOR UPDATE').get(id) as any;
+        if (!supplier) {
+          throw Object.assign(new Error("Fournisseur introuvable"), { statusCode: 404 });
+        }
+        supplierName = supplier.name;
+        await db.prepare('UPDATE suppliers SET debt = debt + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(amount, id);
+        await db.prepare(`
+          INSERT INTO supplier_history (id, supplier_id, type, amount, description, payment_method)
+          VALUES (?, ?, 'CHARGE', ?, ?, 'CREDIT')
+        `).run(historyId, id, amount, description);
+      });
+
+      logActivity(req, 'SUPPLIER', 'update', `Achat / Charge de ${amount} DH chez ${supplierName} (${description})`);
       res.json({ status: "success" });
     } catch (error: any) {
-      res.status(500).json({ status: "error", message: error.message });
+      const code = error?.statusCode || 500;
+      res.status(code).json({ status: "error", message: code < 500 ? error.message : safeErrorMessage(error) });
     }
   });
 
-  app.get("/api/suppliers/:id/history", async (req, res) => {
-    const history = await db.prepare('SELECT * FROM supplier_history WHERE supplier_id = ? ORDER BY date DESC').all(req.params.id);
-    res.json(toCamel(history));
+  app.get("/api/suppliers/:id/history", requirePermission('supplierDebt'), async (req, res) => {
+    try {
+      const history = await db.prepare('SELECT * FROM supplier_history WHERE supplier_id = ? ORDER BY date DESC').all(req.params.id);
+      res.json(toCamel(history));
+    } catch (error: any) {
+      res.status(500).json({ status: "error", message: safeErrorMessage(error) });
+    }
   });
 
   // --- Draft Sales API ---
@@ -2017,10 +2432,116 @@ async function startServer() {
 
   // --- Sales API ---
   app.get("/api/sales", async (req, res) => {
-    if (!req.query.page) {
-      const sales = await db.prepare(`
+    try {
+      const canSeeProfits = hasPermission(req, 'profits');
+      const canSeeCost = hasPermission(req, 'viewCostPrice');
+      const sanitizeSales = (list: any[]) =>
+        list.map((s) => ({
+          ...s,
+          profit: canSeeProfits ? s.profit : 0,
+          items: Array.isArray(s.items)
+            ? s.items.map((it: any) => (canSeeCost ? it : { ...it, costPrice: 0 }))
+            : [],
+        }));
+
+      if (!req.query.page) {
+        const sales = await db.prepare(`
+          SELECT 
+            s.*,
+            COALESCE(
+              (
+                SELECT SUM((si.price - COALESCE(si.cost_price, p.cost_price, si.price)) * si.qty)
+                FROM sale_items si
+                LEFT JOIN products p ON si.product_id = p.id
+                WHERE si.sale_id = s.id
+              ), 0
+            ) - COALESCE(s.discount, 0) as profit
+          FROM sales s 
+          ORDER BY s.date DESC
+        `).all();
+        const saleItems = await db.prepare(`
+          SELECT si.*, COALESCE(si.cost_price, p.cost_price, 0) as cost_price 
+          FROM sale_items si 
+          LEFT JOIN products p ON si.product_id = p.id
+        `).all();
+        const itemsBySale = saleItems.reduce((acc: any, item: any) => {
+          if (!acc[item.sale_id]) acc[item.sale_id] = [];
+          acc[item.sale_id].push(item);
+          return acc;
+        }, {});
+        const salesWithItems = sales.map((sale: any) => ({
+          ...sale,
+          items: itemsBySale[sale.id] || []
+        }));
+        return res.json(sanitizeSales(toCamel(salesWithItems)));
+      }
+      
+      const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
+      const limit = Math.min(200, Math.max(1, parseInt(req.query.limit as string, 10) || 50));
+      const search = req.query.search ? `%${req.query.search}%` : null;
+      const methodFilter = req.query.paymentMethod ? String(req.query.paymentMethod).toLowerCase() : null;
+      const startDate = req.query.startDate ? String(req.query.startDate) : null;
+      const endDate = req.query.endDate ? String(req.query.endDate) : null;
+      
+      const conditions: string[] = [];
+      const params: any[] = [];
+
+      if (search) {
+        conditions.push('(CAST(s.invoice_number AS TEXT) ILIKE ? OR s.customer_name ILIKE ? OR c.name ILIKE ? OR s.check_number ILIKE ? OR s.check_owner ILIKE ? OR s.id ILIKE ? OR u.username ILIKE ?)');
+        params.push(search, search, search, search, search, search, search);
+      }
+      if (methodFilter && methodFilter !== 'all') {
+        conditions.push('LOWER(COALESCE(s.payment_method, \'cash\')) = ?');
+        params.push(methodFilter);
+      }
+      if (startDate) {
+        conditions.push("(s.date AT TIME ZONE 'Africa/Casablanca')::date >= ?::date");
+        params.push(startDate);
+      }
+      if (endDate) {
+        conditions.push("(s.date AT TIME ZONE 'Africa/Casablanca')::date <= ?::date");
+        params.push(endDate);
+      }
+
+      const whereSql = conditions.length > 0 ? ` WHERE ${conditions.join(' AND ')}` : '';
+      const baseJoin = `
+        FROM sales s
+        LEFT JOIN customers c ON s.customer_id = c.id
+        LEFT JOIN LATERAL (
+          SELECT username, email FROM users WHERE id = s.staff_id OR username = s.staff_id LIMIT 1
+        ) u ON TRUE
+      `;
+
+      const countQuery = `
+        SELECT
+          COUNT(*) as count,
+          COALESCE(SUM(s.total), 0) as sum_total,
+          COALESCE(SUM(s.discount), 0) as sum_discount,
+          COALESCE(SUM(CASE
+            WHEN LOWER(COALESCE(s.payment_method, 'cash')) IN ('cash', 'card') THEN s.total
+            WHEN LOWER(s.payment_method) = 'mixte' THEN COALESCE(s.cash_amount, 0)
+            ELSE 0
+          END), 0) as sum_cash_collected,
+          COALESCE(SUM(CASE
+            WHEN LOWER(s.payment_method) = 'check' THEN COALESCE(s.check_amount, s.total)
+            WHEN LOWER(s.payment_method) = 'mixte' THEN COALESCE(s.check_amount, 0)
+            ELSE 0
+          END), 0) as sum_checks,
+          COALESCE(SUM(CASE
+            WHEN LOWER(s.payment_method) = 'debt' THEN s.total
+            WHEN LOWER(s.payment_method) = 'mixte' THEN COALESCE(s.debt_amount, GREATEST(0, s.total - COALESCE(s.cash_amount, 0) - COALESCE(s.check_amount, 0)))
+            WHEN LOWER(s.payment_method) = 'check' AND s.check_amount IS NOT NULL AND s.check_amount < s.total THEN (s.total - s.check_amount)
+            ELSE 0
+          END), 0) as sum_debt,
+          COALESCE(SUM(CASE WHEN LOWER(s.payment_method) = 'debt' OR COALESCE(s.debt_amount, 0) > 0 THEN 1 ELSE 0 END), 0) as debt_count
+        ${baseJoin}
+        ${whereSql}
+      `;
+
+      const query = `
         SELECT 
-          s.*,
+          s.*, 
+          COALESCE(u.username, u.email, s.staff_id) as staff_name,
           COALESCE(
             (
               SELECT SUM((si.price - COALESCE(si.cost_price, p.cost_price, si.price)) * si.qty)
@@ -2029,103 +2550,76 @@ async function startServer() {
               WHERE si.sale_id = s.id
             ), 0
           ) - COALESCE(s.discount, 0) as profit
-        FROM sales s 
-        ORDER BY s.date DESC
-      `).all();
-      const saleItems = await db.prepare(`
-        SELECT si.*, COALESCE(si.cost_price, p.cost_price, 0) as cost_price 
-        FROM sale_items si 
-        LEFT JOIN products p ON si.product_id = p.id
-      `).all();
-      const itemsBySale = saleItems.reduce((acc: any, item: any) => {
-        if (!acc[item.sale_id]) acc[item.sale_id] = [];
-        acc[item.sale_id].push(item);
-        return acc;
-      }, {});
+        ${baseJoin}
+        ${whereSql}
+        ORDER BY s.date DESC LIMIT ? OFFSET ?
+      `;
+      
+      const aggRow = (await db.prepare(countQuery).get(...params)) as any;
+      const total = parseInt(aggRow?.count || '0', 10);
+      const sales = await db.prepare(query).all(...params, limit, (page - 1) * limit);
+      
+      const saleIds = sales.map((s: any) => s.id);
+      let itemsBySale: Record<string, any[]> = {};
+      if (saleIds.length > 0) {
+        const placeholders = saleIds.map(() => '?').join(',');
+        const saleItems = await db.prepare(`
+          SELECT si.*, COALESCE(si.cost_price, p.cost_price, 0) as cost_price 
+          FROM sale_items si 
+          LEFT JOIN products p ON si.product_id = p.id 
+          WHERE si.sale_id IN (${placeholders})
+        `).all(...saleIds);
+        itemsBySale = saleItems.reduce((acc: any, item: any) => {
+          if (!acc[item.sale_id]) acc[item.sale_id] = [];
+          acc[item.sale_id].push(item);
+          return acc;
+        }, {});
+      }
+      
       const salesWithItems = sales.map((sale: any) => ({
         ...sale,
         items: itemsBySale[sale.id] || []
       }));
-      return res.json(toCamel(salesWithItems));
+      
+      res.json({
+        data: sanitizeSales(toCamel(salesWithItems)),
+        total,
+        page,
+        limit,
+        summary: {
+          totalRevenue: Number(aggRow?.sum_total || 0),
+          totalDiscount: Number(aggRow?.sum_discount || 0),
+          cashCollected: Number(aggRow?.sum_cash_collected || 0),
+          checksTotal: Number(aggRow?.sum_checks || 0),
+          totalDebt: Number(aggRow?.sum_debt || 0),
+          debtCount: parseInt(aggRow?.debt_count || '0', 10),
+        }
+      });
+    } catch (e: any) {
+      res.status(500).json({ status: "error", message: safeErrorMessage(e) });
     }
-    
-    const page = parseInt(req.query.page as string) || 1;
-    const limit = parseInt(req.query.limit as string) || 50;
-    const search = req.query.search ? `%${req.query.search}%` : null;
-    
-    let query = `
-      SELECT 
-        s.*, 
-        COALESCE(u.username, u.email, s.staff_id) as staff_name,
-        COALESCE(
-          (
-            SELECT SUM((si.price - COALESCE(si.cost_price, p.cost_price, si.price)) * si.qty)
-            FROM sale_items si
-            LEFT JOIN products p ON si.product_id = p.id
-            WHERE si.sale_id = s.id
-          ), 0
-        ) - COALESCE(s.discount, 0) as profit
-      FROM sales s 
-      LEFT JOIN customers c ON s.customer_id = c.id 
-      LEFT JOIN users u ON (s.staff_id = u.id OR s.staff_id = u.username)
-    `;
-    let countQuery = 'SELECT COUNT(*) as count FROM sales s LEFT JOIN customers c ON s.customer_id = c.id LEFT JOIN users u ON (s.staff_id = u.id OR s.staff_id = u.username)';
-    let params: any[] = [];
-    
-    if (search) {
-      const searchWhere = ' WHERE CAST(s.invoice_number AS TEXT) LIKE ? OR s.customer_name LIKE ? OR c.name LIKE ? OR s.check_number LIKE ? OR s.check_owner LIKE ? OR s.id LIKE ? OR u.username LIKE ?';
-      query += searchWhere;
-      countQuery += searchWhere;
-      params = [search, search, search, search, search, search, search];
-    }
-    
-    query += ' ORDER BY s.date DESC LIMIT ? OFFSET ?';
-    
-    const total = (await db.prepare(countQuery).get(...params) as any).count;
-    const sales = await db.prepare(query).all(...params, limit, (page - 1) * limit);
-    
-    const saleIds = sales.map((s: any) => s.id);
-    let itemsBySale = {};
-    if (saleIds.length > 0) {
-      const placeholders = saleIds.map(() => '?').join(',');
-      const saleItems = await db.prepare(`
-        SELECT si.*, COALESCE(si.cost_price, p.cost_price, 0) as cost_price 
-        FROM sale_items si 
-        LEFT JOIN products p ON si.product_id = p.id 
-        WHERE si.sale_id IN (${placeholders})
-      `).all(...saleIds);
-      itemsBySale = saleItems.reduce((acc: any, item: any) => {
-        if (!acc[item.sale_id]) acc[item.sale_id] = [];
-        acc[item.sale_id].push(item);
-        return acc;
-      }, {});
-    }
-    
-    const salesWithItems = sales.map((sale: any) => ({
-      ...sale,
-      items: (itemsBySale as any)[sale.id] || []
-    }));
-    
-    res.json({ data: toCamel(salesWithItems), total, page, limit });
   });
 
   app.get("/api/sales/:id/items", async (req, res) => {
     const { id } = req.params;
     try {
+      const canSeeCost = hasPermission(req, 'viewCostPrice');
       const items = await db.prepare(`
         SELECT si.*, COALESCE(si.cost_price, p.cost_price, 0) as cost_price 
         FROM sale_items si 
         LEFT JOIN products p ON si.product_id = p.id 
         WHERE si.sale_id = ?
       `).all(id);
-      res.json(toCamel(items));
+      const camel = toCamel(items).map((it: any) => (canSeeCost ? it : { ...it, costPrice: 0 }));
+      res.json(camel);
     } catch (e: any) {
-      res.status(500).json({ status: "error", message: e.message });
+      res.status(500).json({ status: "error", message: safeErrorMessage(e) });
     }
   });
 
   app.get("/api/checks", async (req, res) => {
     try {
+      const canSeeSupplierDebt = hasPermission(req, 'viewSupplierDebtAmount');
       const checks = await db.prepare(`
         SELECT 
           s.id, 
@@ -2133,7 +2627,7 @@ async function startServer() {
           s.check_number, 
           s.check_owner, 
           s.check_due_date,
-          s.check_status,
+          COALESCE(s.check_status, 'PENDING') as check_status,
           s.date, 
           'sale' as type,
           COALESCE(s.customer_name, c.name) as party_name,
@@ -2150,7 +2644,7 @@ async function startServer() {
           p.check_number, 
           p.check_owner, 
           p.check_due_date,
-          p.check_status,
+          COALESCE(p.check_status, 'PENDING') as check_status,
           p.date, 
           'payment' as type,
           c.name as party_name,
@@ -2167,7 +2661,7 @@ async function startServer() {
           sh.check_number,
           sh.check_owner,
           sh.check_due_date,
-          sh.check_status,
+          COALESCE(sh.check_status, 'PENDING') as check_status,
           sh.date,
           'supplier_payment' as type,
           sup.name as party_name,
@@ -2178,14 +2672,18 @@ async function startServer() {
         
         ORDER BY date DESC
       `).all();
-      res.json(toCamel(checks));
+
+      const filtered = toCamel(checks).filter((c: any) =>
+        c.partyRole !== 'supplier' || canSeeSupplierDebt
+      );
+      res.json(filtered);
     } catch (error) {
       console.error("Fetch checks error:", error);
       res.status(500).json({ error: "Failed to fetch checks" });
     }
   });
 
-  app.put("/api/checks/:type/:id/status", async (req, res) => {
+  app.put("/api/checks/:type/:id/status", requirePermission('financials', 'customers', 'supplierDebt'), validate(schemas.checkStatusSchema), async (req, res) => {
     try {
       const { id, type } = req.params;
       const { status } = req.body;
@@ -2195,42 +2693,71 @@ async function startServer() {
       else if (type === 'supplier_payment') tableName = 'supplier_history';
       else return res.status(400).json({ status: "error", message: "Invalid check type" });
 
-      if (type === 'payment') {
-        const payment = await db.prepare('SELECT customer_id, amount, check_number, check_status FROM payments WHERE id = ?').get(id) as any;
-        if (payment && payment.customer_id && payment.check_status !== status) {
-          if (status === 'REJECTED' || status === 'BOUNCED') {
-            await db.prepare('UPDATE customers SET debt = debt + ? WHERE id = ?').run(payment.amount, payment.customer_id);
-            await db.prepare("INSERT INTO customer_history (id, customer_id, type, amount, description) VALUES (?, ?, 'DEBT', ?, ?)").run(uuidv4(), payment.customer_id, payment.amount, `Chèque impayé / rejeté #${payment.check_number || ''}`);
-          } else if ((payment.check_status === 'REJECTED' || payment.check_status === 'BOUNCED') && (status === 'CASHED' || status === 'PENDING')) {
-            await db.prepare('UPDATE customers SET debt = debt - ? WHERE id = ?').run(payment.amount, payment.customer_id);
-            await db.prepare("INSERT INTO customer_history (id, customer_id, type, amount, description) VALUES (?, ?, 'PAYMENT', ?, ?)").run(uuidv4(), payment.customer_id, payment.amount, `Chèque régularisé #${payment.check_number || ''}`);
-          }
-        }
-      } else if (type === 'sale') {
-        const sale = await db.prepare('SELECT customer_id, total, check_amount, check_number, check_status FROM sales WHERE id = ?').get(id) as any;
-        const checkVal = Number(sale?.check_amount !== undefined && sale?.check_amount !== null ? sale.check_amount : sale?.total || 0);
-        if (sale && sale.customer_id && sale.check_status !== status && checkVal > 0) {
-          if (status === 'REJECTED' || status === 'BOUNCED') {
-            await db.prepare('UPDATE customers SET debt = debt + ? WHERE id = ?').run(checkVal, sale.customer_id);
-            await db.prepare("INSERT INTO customer_history (id, customer_id, type, amount, description) VALUES (?, ?, 'DEBT', ?, ?)").run(uuidv4(), sale.customer_id, checkVal, `Chèque de vente rejeté #${sale.check_number || ''}`);
-          } else if ((sale.check_status === 'REJECTED' || sale.check_status === 'BOUNCED') && (status === 'CASHED' || status === 'PENDING')) {
-            await db.prepare('UPDATE customers SET debt = debt - ? WHERE id = ?').run(checkVal, sale.customer_id);
-            await db.prepare("INSERT INTO customer_history (id, customer_id, type, amount, description) VALUES (?, ?, 'PAYMENT', ?, ?)").run(uuidv4(), sale.customer_id, checkVal, `Chèque de vente régularisé #${sale.check_number || ''}`);
-          }
-        }
-      }
+      const isBounced = (s?: string | null) => s === 'REJECTED' || s === 'BOUNCED';
 
-      await db.prepare(`UPDATE ${tableName} SET check_status = $1 WHERE id = $2`).run(status, id);
+      await db.transaction(async () => {
+        if (type === 'payment') {
+          const payment = await db.prepare('SELECT customer_id, amount, check_number, check_status FROM payments WHERE id = ? FOR UPDATE').get(id) as any;
+          if (!payment) throw Object.assign(new Error("Chèque introuvable"), { statusCode: 404 });
+          const oldStatus = (payment.check_status || 'PENDING').toUpperCase();
+          if (payment.customer_id && oldStatus !== status) {
+            // Only adjust debt when crossing the bounced <-> non-bounced boundary (never double-charge REJECTED <-> BOUNCED!)
+            if (!isBounced(oldStatus) && isBounced(status)) {
+              await db.prepare('UPDATE customers SET debt = debt + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(round2(payment.amount), payment.customer_id);
+              await db.prepare("INSERT INTO customer_history (id, customer_id, type, amount, description, payment_method) VALUES (?, ?, 'DEBT', ?, ?, 'CHECK')").run(uuidv4(), payment.customer_id, round2(payment.amount), `Chèque impayé / rejeté #${payment.check_number || ''}`);
+            } else if (isBounced(oldStatus) && !isBounced(status)) {
+              await db.prepare('UPDATE customers SET debt = debt - ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(round2(payment.amount), payment.customer_id);
+              await db.prepare("INSERT INTO customer_history (id, customer_id, type, amount, description, payment_method) VALUES (?, ?, 'PAYMENT', ?, ?, 'CHECK')").run(uuidv4(), payment.customer_id, round2(payment.amount), `Chèque régularisé #${payment.check_number || ''}`);
+            }
+          }
+          await db.prepare('UPDATE customer_history SET check_status = ? WHERE id = ?').run(status, id);
+        } else if (type === 'sale') {
+          const sale = await db.prepare('SELECT customer_id, total, check_amount, check_number, check_status FROM sales WHERE id = ? FOR UPDATE').get(id) as any;
+          if (!sale) throw Object.assign(new Error("Chèque de vente introuvable"), { statusCode: 404 });
+          const oldStatus = (sale.check_status || 'PENDING').toUpperCase();
+          const checkVal = round2(sale.check_amount !== undefined && sale.check_amount !== null ? Number(sale.check_amount) : Number(sale.total || 0));
+          if (sale.customer_id && oldStatus !== status && checkVal > 0) {
+            if (!isBounced(oldStatus) && isBounced(status)) {
+              await db.prepare('UPDATE customers SET debt = debt + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(checkVal, sale.customer_id);
+              await db.prepare('UPDATE sales SET debt_amount = COALESCE(debt_amount, 0) + ? WHERE id = ?').run(checkVal, id);
+              await db.prepare("INSERT INTO customer_history (id, customer_id, type, amount, description, payment_method) VALUES (?, ?, 'DEBT', ?, ?, 'CHECK')").run(uuidv4(), sale.customer_id, checkVal, `Chèque de vente rejeté #${sale.check_number || ''}`);
+            } else if (isBounced(oldStatus) && !isBounced(status)) {
+              await db.prepare('UPDATE customers SET debt = debt - ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(checkVal, sale.customer_id);
+              await db.prepare('UPDATE sales SET debt_amount = GREATEST(0, COALESCE(debt_amount, 0) - ?) WHERE id = ?').run(checkVal, id);
+              await db.prepare("INSERT INTO customer_history (id, customer_id, type, amount, description, payment_method) VALUES (?, ?, 'PAYMENT', ?, ?, 'CHECK')").run(uuidv4(), sale.customer_id, checkVal, `Chèque de vente régularisé #${sale.check_number || ''}`);
+            }
+          }
+        } else if (type === 'supplier_payment') {
+          const sh = await db.prepare('SELECT supplier_id, amount, check_number, check_status FROM supplier_history WHERE id = ? FOR UPDATE').get(id) as any;
+          if (!sh) throw Object.assign(new Error("Chèque fournisseur introuvable"), { statusCode: 404 });
+          const oldStatus = (sh.check_status || 'PENDING').toUpperCase();
+          if (sh.supplier_id && oldStatus !== status) {
+            // Restore supplier debt when a supplier check bounces; reverse if regularized
+            if (!isBounced(oldStatus) && isBounced(status)) {
+              await db.prepare('UPDATE suppliers SET debt = debt + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(round2(sh.amount), sh.supplier_id);
+              await db.prepare("INSERT INTO supplier_history (id, supplier_id, type, amount, description, payment_method) VALUES (?, ?, 'CHARGE', ?, ?, 'CHECK_BOUNCE')").run(uuidv4(), sh.supplier_id, round2(sh.amount), `Chèque fournisseur rejeté #${sh.check_number || ''}`);
+            } else if (isBounced(oldStatus) && !isBounced(status)) {
+              await db.prepare('UPDATE suppliers SET debt = debt - ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(round2(sh.amount), sh.supplier_id);
+              await db.prepare("INSERT INTO supplier_history (id, supplier_id, type, amount, description, payment_method) VALUES (?, ?, 'PAYMENT', ?, ?, 'CHECK_REGULARIZED')").run(uuidv4(), sh.supplier_id, round2(sh.amount), `Chèque fournisseur régularisé #${sh.check_number || ''}`);
+            }
+          }
+        }
+
+        await db.prepare(`UPDATE ${tableName} SET check_status = $1 WHERE id = $2`).run(status, id);
+      });
+
+      logActivity(req, 'PAYMENT', 'update', `Statut chèque (${type} #${id.slice(0, 8)}) changé en ${status}`);
       res.json({ status: "success", message: "Status updated" });
     } catch (err: any) {
-      res.status(500).json({ status: "error", message: err.message });
+      const code = err?.statusCode || 500;
+      res.status(code).json({ status: "error", message: code < 500 ? err.message : safeErrorMessage(err) });
     }
   });
 
-  app.put("/api/checks/:type/:id/date", async (req, res) => {
+  app.put("/api/checks/:type/:id/date", requirePermission('financials', 'customers', 'supplierDebt'), async (req, res) => {
     try {
       const { id, type } = req.params;
-      const { date } = req.body;
+      const { date } = req.body || {};
       let tableName = '';
       if (type === 'sale') tableName = 'sales';
       else if (type === 'payment') tableName = 'payments';
@@ -2238,272 +2765,452 @@ async function startServer() {
       else return res.status(400).json({ status: "error", message: "Invalid check type" });
 
       await db.prepare(`UPDATE ${tableName} SET check_due_date = $1 WHERE id = $2`).run(date || null, id);
+      if (type === 'payment') {
+        await db.prepare('UPDATE customer_history SET check_due_date = $1 WHERE id = $2').run(date || null, id);
+      }
       res.json({ status: "success", message: "Date updated" });
     } catch (err: any) {
-      res.status(500).json({ status: "error", message: err.message });
+      res.status(500).json({ status: "error", message: safeErrorMessage(err) });
     }
   });
 
-  app.put("/api/checks/:type/:id/amount", async (req, res) => {
+  app.put("/api/checks/:type/:id/amount", requirePermission('financials', 'customers', 'supplierDebt'), validate(schemas.checkAmountSchema), async (req, res) => {
     try {
       const { id, type } = req.params;
-      const { amount } = req.body;
-      const newAmount = Number(amount);
+      const newAmount = round2(req.body.amount);
       
       await db.transaction(async () => {
         if (type === 'sale') {
-          const sale = await db.prepare('SELECT total, COALESCE(check_amount, total) as old_amount, customer_id FROM sales WHERE id = ?').get(id) as any;
-          if (!sale) throw new Error("Sale not found");
-          const diff = sale.old_amount - newAmount;
-          await db.prepare('UPDATE sales SET check_amount = ? WHERE id = ?').run(newAmount, id);
-          if (sale.customer_id && diff !== 0) {
-            await db.prepare('UPDATE customers SET debt = debt + ? WHERE id = ?').run(diff, sale.customer_id);
+          const sale = await db.prepare('SELECT total, COALESCE(check_amount, total) as old_amount, customer_id, check_status FROM sales WHERE id = ? FOR UPDATE').get(id) as any;
+          if (!sale) throw Object.assign(new Error("Sale not found"), { statusCode: 404 });
+          const st = (sale.check_status || 'PENDING').toUpperCase();
+          if (st !== 'PENDING') {
+            throw Object.assign(new Error("Impossible de modifier le montant d'un chèque déjà encaissé ou rejeté."), { statusCode: 400 });
+          }
+          const diff = round2(Number(sale.old_amount) - newAmount);
+          await db.prepare('UPDATE sales SET check_amount = ?, debt_amount = GREATEST(0, COALESCE(debt_amount, 0) + ?) WHERE id = ?').run(newAmount, diff, id);
+          if (sale.customer_id && Math.abs(diff) > 0.005) {
+            await db.prepare('UPDATE customers SET debt = debt + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(diff, sale.customer_id);
             const desc = diff > 0 ? `Ajustement Chèque (Reste à payer)` : `Ajustement Chèque (Surplus)`;
             const historyType = diff > 0 ? 'DEBT' : 'PAYMENT';
-            await db.prepare('INSERT INTO customer_history (id, customer_id, type, amount, description) VALUES (?, ?, ?, ?, ?)').run(uuidv4(), sale.customer_id, historyType, Math.abs(diff), desc);
+            await db.prepare("INSERT INTO customer_history (id, customer_id, type, amount, description, payment_method) VALUES (?, ?, ?, ?, ?, 'ADJUSTMENT')").run(uuidv4(), sale.customer_id, historyType, Math.abs(diff), desc);
           }
         } else if (type === 'payment') {
-          const payment = await db.prepare('SELECT amount as old_amount, customer_id FROM payments WHERE id = ?').get(id) as any;
-          if (!payment) throw new Error("Payment not found");
-          const diff = payment.old_amount - newAmount;
+          const payment = await db.prepare('SELECT amount as old_amount, customer_id, check_status FROM payments WHERE id = ? FOR UPDATE').get(id) as any;
+          if (!payment) throw Object.assign(new Error("Payment not found"), { statusCode: 404 });
+          const st = (payment.check_status || 'PENDING').toUpperCase();
+          if (st !== 'PENDING') {
+            throw Object.assign(new Error("Impossible de modifier le montant d'un chèque déjà encaissé ou rejeté."), { statusCode: 400 });
+          }
+          const diff = round2(Number(payment.old_amount) - newAmount);
           await db.prepare('UPDATE payments SET amount = ? WHERE id = ?').run(newAmount, id);
-          if (payment.customer_id && diff !== 0) {
-            await db.prepare('UPDATE customers SET debt = debt + ? WHERE id = ?').run(diff, payment.customer_id);
-            const desc = diff > 0 ? `Ajustement Chèque (Reste à payer)` : `Ajustement Chèque (Surplus)`;
-            const historyType = diff > 0 ? 'DEBT' : 'PAYMENT';
-            await db.prepare('INSERT INTO customer_history (id, customer_id, type, amount, description) VALUES (?, ?, ?, ?, ?)').run(uuidv4(), payment.customer_id, historyType, Math.abs(diff), desc);
+          await db.prepare('UPDATE customer_history SET amount = ? WHERE id = ?').run(newAmount, id);
+          if (payment.customer_id && Math.abs(diff) > 0.005) {
+            await db.prepare('UPDATE customers SET debt = debt + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(diff, payment.customer_id);
           }
         } else if (type === 'supplier_payment') {
-          const payment = await db.prepare('SELECT amount as old_amount, supplier_id FROM supplier_history WHERE id = ?').get(id) as any;
-          if (!payment) throw new Error("Payment not found");
-          const diff = payment.old_amount - newAmount;
+          const payment = await db.prepare('SELECT amount as old_amount, supplier_id, check_status FROM supplier_history WHERE id = ? FOR UPDATE').get(id) as any;
+          if (!payment) throw Object.assign(new Error("Payment not found"), { statusCode: 404 });
+          const st = (payment.check_status || 'PENDING').toUpperCase();
+          if (st !== 'PENDING') {
+            throw Object.assign(new Error("Impossible de modifier le montant d'un chèque déjà encaissé ou rejeté."), { statusCode: 400 });
+          }
+          const diff = round2(Number(payment.old_amount) - newAmount);
+          // Update the original payment row ONLY (no duplicate adjustment row!) so ledger sum matches suppliers.debt
           await db.prepare('UPDATE supplier_history SET amount = ? WHERE id = ?').run(newAmount, id);
-          if (payment.supplier_id && diff !== 0) {
-            await db.prepare('UPDATE suppliers SET debt = debt + ? WHERE id = ?').run(diff, payment.supplier_id);
-            const desc = diff > 0 ? `Ajustement Chèque (Reste à payer)` : `Ajustement Chèque (Surplus)`;
-            const historyType = diff > 0 ? 'CHARGE' : 'PAYMENT';
-            await db.prepare('INSERT INTO supplier_history (id, supplier_id, type, amount, description) VALUES (?, ?, ?, ?, ?)').run(uuidv4(), payment.supplier_id, historyType, Math.abs(diff), desc);
+          if (payment.supplier_id && Math.abs(diff) > 0.005) {
+            await db.prepare('UPDATE suppliers SET debt = debt + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(diff, payment.supplier_id);
           }
         } else {
-          throw new Error("Invalid check type");
+          throw Object.assign(new Error("Invalid check type"), { statusCode: 400 });
         }
       });
+
+      logActivity(req, 'PAYMENT', 'update', `Montant du chèque (${type} #${id.slice(0, 8)}) mis à jour à ${newAmount} DH`);
       res.json({ status: "success", message: "Amount updated" });
     } catch (err: any) {
-      res.status(500).json({ status: "error", message: err.message });
+      const code = err?.statusCode || 500;
+      res.status(code).json({ status: "error", message: code < 500 ? err.message : safeErrorMessage(err) });
     }
   });
 
   app.get("/api/dashboard/stats", async (req, res) => {
     try {
-      const today = new Date().toISOString().split('T')[0];
-      const salesToday = (await db.prepare("SELECT SUM(total) as total, COUNT(*) as count FROM sales WHERE date(date) = ?").get(today) as any) || { total: 0, count: 0 };
-      
-      const products = await db.prepare('SELECT id, name, qty, min_stock, price FROM products').all() as any[];
-      const lowStockCount = products.filter((p: any) => p.qty <= (p.min_stock ?? 5) && p.qty > 0).length;
-      const outOfStockCount = products.filter((p: any) => p.qty === 0).length;
-      
-      const customers = await db.prepare('SELECT SUM(debt) as total_debt FROM customers').get() as any;
-      const suppliers = await db.prepare('SELECT SUM(debt) as total_debt FROM suppliers').get() as any;
+      const salesToday = (await db.prepare(`
+        SELECT
+          COALESCE(SUM(total), 0) as total,
+          COUNT(*) as count
+        FROM sales
+        WHERE (date AT TIME ZONE 'Africa/Casablanca')::date = (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Casablanca')::date
+      `).get() as any) || { total: 0, count: 0 };
 
-      const damagesRow = await db.prepare("SELECT SUM(quantity * cost_price) as total_loss FROM stock_movements WHERE type = 'out' AND reason LIKE '[DAMAGE]%'").get() as any;
+      const returnsToday = (await db.prepare(`
+        SELECT COALESCE(SUM(total_refund), 0) as total
+        FROM customer_returns
+        WHERE (date AT TIME ZONE 'Africa/Casablanca')::date = (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Casablanca')::date
+      `).get() as any) || { total: 0 };
+      
+      const products = await db.prepare('SELECT id, name, qty, min_stock, price, is_archived FROM products WHERE COALESCE(is_archived, FALSE) = FALSE').all() as any[];
+      const lowStockCount = products.filter((p: any) => Number(p.qty) <= (p.min_stock ?? 5) && Number(p.qty) > 0).length;
+      const outOfStockCount = products.filter((p: any) => Number(p.qty) <= 0).length;
+      
+      const customers = await db.prepare('SELECT COALESCE(SUM(GREATEST(debt, 0)), 0) as total_debt FROM customers').get() as any;
+      const suppliers = await db.prepare('SELECT COALESCE(SUM(GREATEST(debt, 0)), 0) as total_debt FROM suppliers').get() as any;
 
+      const damagesRow = await db.prepare("SELECT COALESCE(SUM(quantity * cost_price), 0) as total_loss FROM stock_movements WHERE type = 'out' AND reason LIKE '[DAMAGE]%'").get() as any;
+
+      const canSeeSupplierDebt = hasPermission(req, 'viewSupplierDebtAmount');
       res.json({
-        salesToday: salesToday.total || 0,
-        salesCountToday: salesToday.count || 0,
+        salesToday: round2(Number(salesToday.total || 0) - Number(returnsToday.total || 0)),
+        salesCountToday: parseInt(salesToday.count || '0', 10),
         lowStockCount,
         outOfStockCount,
-        totalCustomerDebt: customers?.total_debt || 0,
-        totalSupplierDebt: suppliers?.total_debt || 0,
+        totalCustomerDebt: round2(Number(customers?.total_debt || 0)),
+        totalSupplierDebt: canSeeSupplierDebt ? round2(Number(suppliers?.total_debt || 0)) : 0,
         productsCount: products.length,
-        totalDamagesLoss: damagesRow?.total_loss || 0
+        totalDamagesLoss: round2(Number(damagesRow?.total_loss || 0))
       });
     } catch (err: any) {
-      res.status(500).json({ status: "error", message: err.message });
+      res.status(500).json({ status: "error", message: safeErrorMessage(err) });
     }
   });
 
-  app.get("/api/reports/damages", authMiddleware, async (req, res) => {
+  app.get("/api/reports/damages", authMiddleware, requirePermission('stock', 'editStock', 'financials'), async (req, res) => {
     try {
       const damages = await db.prepare("SELECT * FROM stock_movements WHERE type = 'out' AND reason LIKE '[DAMAGE]%' ORDER BY timestamp DESC").all();
       res.json(toCamel(damages));
     } catch (err: any) {
-      res.status(500).json({ status: "error", message: err.message });
+      res.status(500).json({ status: "error", message: safeErrorMessage(err) });
     }
   });
-  app.delete("/api/damages/:id", authMiddleware, async (req, res) => {
+
+  app.delete("/api/damages/:id", authMiddleware, requirePermission('editStock'), async (req, res) => {
     try {
-      const movement = await db.prepare("SELECT * FROM stock_movements WHERE id = ?").get(req.params.id) as any;
-      if (!movement) {
-        return res.status(404).json({ status: "error", message: "Damage record not found" });
+      let restoredProductName = '';
+      let restoredQty = 0;
+
+      await db.transaction(async () => {
+        // Strictly restrict deletion to genuine [DAMAGE] stock-out records only!
+        const movement = await db.prepare(
+          "SELECT * FROM stock_movements WHERE id = ? AND type = 'out' AND reason LIKE '[DAMAGE]%' FOR UPDATE"
+        ).get(req.params.id) as any;
+        if (!movement) {
+          throw Object.assign(new Error("Enregistrement de perte/avarie introuvable"), { statusCode: 404 });
+        }
+
+        restoredQty = round3(Number(movement.quantity || 0));
+        restoredProductName = movement.product_name || '';
+
+        if (movement.product_id && restoredQty > 0) {
+          const prod = await db.prepare('SELECT supplier, supplier_id, cost_price FROM products WHERE id = ? FOR UPDATE').get(movement.product_id) as any;
+          const lotCost = round2(Number(movement.cost_price || prod?.cost_price || 0));
+          await db.prepare("UPDATE products SET qty = qty + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(restoredQty, movement.product_id);
+          await db.prepare(`
+            INSERT INTO product_lots (id, product_id, qty, cost_price, supplier, supplier_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+          `).run(uuidv4(), movement.product_id, restoredQty, lotCost, prod?.supplier || null, prod?.supplier_id || null);
+          await syncProductWac(movement.product_id);
+        }
+
+        await db.prepare("DELETE FROM stock_movements WHERE id = ?").run(req.params.id);
+      });
+
+      if (restoredProductName) {
+        await resolveStockNotification(restoredProductName);
       }
-      
-      await db.prepare("UPDATE products SET qty = qty + ? WHERE id = ?").run(movement.quantity, movement.product_id);
-      await db.prepare("DELETE FROM stock_movements WHERE id = ?").run(req.params.id);
-      
+      logActivity(req, 'STOCK', 'delete', `Annulation perte/avarie : ${restoredProductName} (+${restoredQty} unités restituées)`);
       res.json({ status: "success" });
     } catch (error: any) {
-      res.status(500).json({ status: "error", message: error.message || "Error" });
+      const code = error?.statusCode || 500;
+      res.status(code).json({ status: "error", message: code < 500 ? error.message : safeErrorMessage(error) });
     }
   });
 
   app.post("/api/sales", validate(schemas.saleSchema), async (req, res) => {
-    const { total, subtotal, discount, paymentMethod, customerId, customerName, staffId, items, checkNumber, checkOwner, checkDueDate, checkAmount, cashAmount, debtAmount } = req.body;
+    const { discount, paymentMethod, customerId, customerName, items, checkNumber, checkOwner, checkDueDate, checkAmount, cashAmount, debtAmount } = req.body;
+    const caller = (req as any).user;
+    // Always attribute sale to the verified authenticated user (prevents identity spoofing)
+    const verifiedStaffId = caller?.userId || 'system';
     const saleId = uuidv4();
 
-    const transaction = async () => {
-      // 0. Get next invoice number
-      const nextInvoice = ((await db.prepare('SELECT COALESCE(MAX(invoice_number), 0) + 1 as next FROM sales').get()) as any).next;
-
-      let finalCash = 0;
-      let finalCheck = 0;
-      let addedDebt = 0;
-
-      if (paymentMethod === 'debt') {
-        addedDebt = total;
-      } else if (paymentMethod === 'cash') {
-        finalCash = total;
-      } else if (paymentMethod === 'check') {
-        finalCheck = checkAmount !== undefined && checkAmount !== null ? Number(checkAmount) : total;
-        if (finalCheck < total) {
-          addedDebt = total - finalCheck;
-        }
-      } else if (paymentMethod === 'mixte') {
-        finalCash = Number(cashAmount || 0);
-        finalCheck = Number(checkAmount || 0);
-        addedDebt = debtAmount !== undefined && debtAmount !== null ? Number(debtAmount) : Math.max(0, total - finalCash - finalCheck);
-      }
-
-      // 1. Create Sale Record
-      await db.prepare(`
-        INSERT INTO sales (id, invoice_number, total, subtotal, discount, payment_method, customer_id, customer_name, staff_id, check_number, check_owner, check_due_date, check_amount, cash_amount, debt_amount)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(saleId, nextInvoice, total, subtotal, discount, paymentMethod, customerId, customerName, staffId, checkNumber, checkOwner, checkDueDate || null, finalCheck, finalCash, addedDebt);
-
-      // 2. Create Items & Update Stock
-      for (const item of items) {
-        // Prevent negative stock
-        const currentProduct = (await db.prepare('SELECT qty FROM products WHERE id = ?').get(item.productId)) as any;
-        if (!currentProduct || currentProduct.qty < item.qty) {
-          throw new Error(`Stock insuffisant pour le produit: ${item.name}`);
-        }
-
-        await db.prepare('UPDATE products SET qty = qty - ? WHERE id = ?').run(item.qty, item.productId);
-
-        // Deduct from product_lots in FIFO order (oldest lot first) and calculate exact FIFO cost
-        let remainingToDeduct = item.qty;
-        let totalCostForLine = 0;
-        const activeLots = await db.prepare('SELECT id, qty, cost_price FROM product_lots WHERE product_id = ? AND qty > 0 ORDER BY created_at ASC').all(item.productId);
-        for (const lot of activeLots) {
-          if (remainingToDeduct <= 0) break;
-          const deduct = Math.min(lot.qty, remainingToDeduct);
-          await db.prepare('UPDATE product_lots SET qty = qty - ? WHERE id = ?').run(deduct, lot.id);
-          const lotUnitCost = Number(lot.cost_price || 0);
-          totalCostForLine += deduct * lotUnitCost;
-          remainingToDeduct -= deduct;
-
-          // Record stock movement for this FIFO lot deduction
-          await db.prepare(`
-            INSERT INTO stock_movements (id, product_id, product_name, type, quantity, reason, actor, cost_price)
-            VALUES (?, ?, ?, 'sale', ?, ?, ?, ?)
-          `).run(uuidv4(), item.productId, item.name, deduct, `Sale #${saleId.slice(0, 8)}`, staffId, lotUnitCost);
-        }
-
-        // If any remaining quantity without lot (e.g. legacy stock), fallback to product cost_price
-        if (remainingToDeduct > 0) {
-          const fallbackCost = Number(currentProduct.cost_price || 0);
-          totalCostForLine += remainingToDeduct * fallbackCost;
-          await db.prepare(`
-            INSERT INTO stock_movements (id, product_id, product_name, type, quantity, reason, actor, cost_price)
-            VALUES (?, ?, ?, 'sale', ?, ?, ?, ?)
-          `).run(uuidv4(), item.productId, item.name, remainingToDeduct, `Sale #${saleId.slice(0, 8)}`, staffId, fallbackCost);
-        }
-
-        const avgUnitCost = item.qty > 0 ? (totalCostForLine / item.qty) : (currentProduct.cost_price || 0);
-
-        await db.prepare(`
-          INSERT INTO sale_items (sale_id, product_id, name, price, qty, cost_price)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `).run(saleId, item.productId, item.name, item.price, item.qty, avgUnitCost);
-
-        // Check for low stock alert
-        const updatedProduct = (await db.prepare('SELECT name, qty, min_stock, is_archived FROM products WHERE id = ?').get(item.productId)) as any;
-        if (updatedProduct && !updatedProduct.is_archived && updatedProduct.qty <= (updatedProduct.min_stock || 5)) {
-          createNotification('STOCK', 'تنبيه مخزون منخفض / Low Stock Alert', 
-            `${updatedProduct.name}: Current quantity is ${updatedProduct.qty}`);
-        }
-      }
-
-      // 3. Update Customer Debt
-      if (addedDebt > 0 && customerId) {
-        await db.prepare('UPDATE customers SET debt = debt + ? WHERE id = ?').run(addedDebt, customerId);
-        let debtDesc = `Facture #${nextInvoice} (Crédit)`;
-        if (paymentMethod === 'check') debtDesc = `Reste de la facture #${nextInvoice} (Chèque)`;
-        else if (paymentMethod === 'mixte') debtDesc = `Facture #${nextInvoice} (Paiement mixte - Reste crédit : ${addedDebt} DH)`;
-        await db.prepare(`
-          INSERT INTO customer_history (id, customer_id, type, amount, description)
-          VALUES (?, ?, 'DEBT', ?, ?)
-        `).run(uuidv4(), customerId, addedDebt, debtDesc);
-      }
-
-      logActivity(req, 'SALE', 'create', `Nouvelle vente - Facture N° ${nextInvoice} - Total : ${total}`, staffId, 'Staff');
-    };
-
     try {
-      await db.transaction(async () => {
-        await transaction();
+      const createdInvoiceNumber = await db.transaction(async () => {
+        // 0. Server-side authoritative subtotal & total recomputation
+        const computedSubtotal = round2(items.reduce((acc: number, it: any) => acc + Number(it.price) * Number(it.qty), 0));
+        const cleanDiscount = round2(Number(discount || 0));
+        if (cleanDiscount < 0 || cleanDiscount > computedSubtotal + 0.005) {
+          throw Object.assign(
+            new Error(`Remise invalide (${cleanDiscount} DH) pour un sous-total de ${computedSubtotal} DH.`),
+            { statusCode: 400 }
+          );
+        }
+        const computedTotal = round2(Math.max(0, computedSubtotal - cleanDiscount));
+
+        let finalCash = 0;
+        let finalCheck = 0;
+        let addedDebt = 0;
+
+        if (paymentMethod === 'debt') {
+          addedDebt = computedTotal;
+        } else if (paymentMethod === 'cash' || paymentMethod === 'card') {
+          finalCash = paymentMethod === 'cash' ? computedTotal : 0;
+        } else if (paymentMethod === 'check') {
+          finalCheck = checkAmount !== undefined && checkAmount !== null ? round2(Number(checkAmount)) : computedTotal;
+          if (finalCheck < 0 || finalCheck > computedTotal + 0.01) {
+            throw Object.assign(new Error("Montant du chèque invalide par rapport au total de la facture."), { statusCode: 400 });
+          }
+          if (finalCheck < computedTotal) {
+            addedDebt = round2(computedTotal - finalCheck);
+          }
+        } else if (paymentMethod === 'mixte') {
+          finalCash = round2(Number(cashAmount || 0));
+          finalCheck = round2(Number(checkAmount || 0));
+          if (finalCash < 0 || finalCheck < 0) {
+            throw Object.assign(new Error("Les montants espèces/chèque ne peuvent pas être négatifs."), { statusCode: 400 });
+          }
+          if (finalCash + finalCheck > computedTotal + 0.01) {
+            throw Object.assign(new Error("La somme espèces + chèque dépasse le total de la facture."), { statusCode: 400 });
+          }
+          const expectedDebt = round2(Math.max(0, computedTotal - finalCash - finalCheck));
+          if (debtAmount !== undefined && debtAmount !== null && Math.abs(round2(Number(debtAmount)) - expectedDebt) > 0.02) {
+            throw Object.assign(
+              new Error(`Incohérence paiement mixte : Espèces (${finalCash}) + Chèque (${finalCheck}) + Crédit (${debtAmount}) != Total (${computedTotal}).`),
+              { statusCode: 400 }
+            );
+          }
+          addedDebt = expectedDebt;
+        }
+
+        if (addedDebt > 0.005 && !customerId) {
+          throw Object.assign(new Error("Un client doit être sélectionné pour toute vente comportant un crédit."), { statusCode: 400 });
+        }
+
+        // 1. Atomic invoice number from PostgreSQL SEQUENCE
+        const seqRow = (await db.prepare("SELECT nextval('sales_invoice_number_seq') as next").get()) as any;
+        const nextInvoice = parseInt(String(seqRow.next), 10);
+
+        // 2. Aggregate requested qty per product and lock rows in deterministic order to avoid deadlocks/overselling
+        const requestedByProduct = new Map<string, { qty: number; name: string }>();
+        for (const item of items) {
+          const prev = requestedByProduct.get(item.productId);
+          requestedByProduct.set(item.productId, {
+            qty: round3((prev?.qty || 0) + Number(item.qty)),
+            name: item.name
+          });
+        }
+        const sortedProductIds = Array.from(requestedByProduct.keys()).sort();
+        const lockedProducts = new Map<string, any>();
+
+        for (const pId of sortedProductIds) {
+          const currentProduct = (await db.prepare(
+            'SELECT id, name, qty, price, cost_price, min_stock, is_archived FROM products WHERE id = ? FOR UPDATE'
+          ).get(pId)) as any;
+          const reqInfo = requestedByProduct.get(pId)!;
+          if (!currentProduct || Number(currentProduct.qty) + 0.0001 < reqInfo.qty) {
+            throw Object.assign(
+              new Error(`Stock insuffisant pour le produit: ${reqInfo.name}`),
+              { statusCode: 400 }
+            );
+          }
+          lockedProducts.set(pId, currentProduct);
+        }
+
+        // 3. Create Sale Record
+        await db.prepare(`
+          INSERT INTO sales (id, invoice_number, total, subtotal, discount, payment_method, customer_id, customer_name, staff_id, check_number, check_owner, check_due_date, check_amount, cash_amount, debt_amount)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          saleId,
+          nextInvoice,
+          computedTotal,
+          computedSubtotal,
+          cleanDiscount,
+          paymentMethod,
+          customerId || null,
+          customerName || null,
+          verifiedStaffId,
+          checkNumber || null,
+          checkOwner || null,
+          checkDueDate || null,
+          finalCheck > 0 ? finalCheck : null,
+          finalCash,
+          addedDebt
+        );
+
+        // 4. Create Items & Update Stock + FIFO Lots with exact fallback cost_price
+        const lowStockAlerts: Array<{ name: string; qty: number }> = [];
+        for (const item of items) {
+          const itemQty = round3(Number(item.qty));
+          const itemPrice = round2(Number(item.price));
+          const currentProduct = lockedProducts.get(item.productId);
+
+          await db.prepare('UPDATE products SET qty = qty - ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(itemQty, item.productId);
+
+          let remainingToDeduct = itemQty;
+          let totalCostForLine = 0;
+          const activeLots = await db.prepare('SELECT id, qty, cost_price FROM product_lots WHERE product_id = ? AND qty > 0 ORDER BY created_at ASC FOR UPDATE').all(item.productId) as any[];
+          for (const lot of activeLots) {
+            if (remainingToDeduct <= 0) break;
+            const deduct = Math.min(Number(lot.qty), remainingToDeduct);
+            await db.prepare('UPDATE product_lots SET qty = qty - ? WHERE id = ?').run(round3(deduct), lot.id);
+            const lotUnitCost = round2(Number(lot.cost_price || 0));
+            totalCostForLine += deduct * lotUnitCost;
+            remainingToDeduct = round3(remainingToDeduct - deduct);
+
+            await db.prepare(`
+              INSERT INTO stock_movements (id, product_id, product_name, type, quantity, reason, actor, cost_price)
+              VALUES (?, ?, ?, 'sale', ?, ?, ?, ?)
+            `).run(uuidv4(), item.productId, item.name, round3(deduct), `Sale #${saleId.slice(0, 8)}`, verifiedStaffId, lotUnitCost);
+          }
+
+          // Fallback to locked product's actual cost_price (NEVER 0 due to missing SELECT column!)
+          if (remainingToDeduct > 0) {
+            const fallbackCost = round2(Number(currentProduct.cost_price || 0));
+            totalCostForLine += remainingToDeduct * fallbackCost;
+            await db.prepare(`
+              INSERT INTO stock_movements (id, product_id, product_name, type, quantity, reason, actor, cost_price)
+              VALUES (?, ?, ?, 'sale', ?, ?, ?, ?)
+            `).run(uuidv4(), item.productId, item.name, remainingToDeduct, `Sale #${saleId.slice(0, 8)}`, verifiedStaffId, fallbackCost);
+          }
+
+          const avgUnitCost = itemQty > 0 ? round2(totalCostForLine / itemQty) : round2(Number(currentProduct.cost_price || 0));
+
+          await db.prepare(`
+            INSERT INTO sale_items (sale_id, product_id, name, price, qty, cost_price)
+            VALUES (?, ?, ?, ?, ?, ?)
+          `).run(saleId, item.productId, item.name, itemPrice, itemQty, avgUnitCost);
+
+          await syncProductWac(item.productId);
+
+          const updatedProduct = (await db.prepare('SELECT name, qty, min_stock, is_archived FROM products WHERE id = ?').get(item.productId)) as any;
+          if (updatedProduct && !updatedProduct.is_archived && Number(updatedProduct.qty) <= (updatedProduct.min_stock || 5)) {
+            lowStockAlerts.push({ name: updatedProduct.name, qty: Number(updatedProduct.qty) });
+          }
+        }
+
+        // 5. Update Customer Debt
+        if (addedDebt > 0.005 && customerId) {
+          const cust = await db.prepare('SELECT id FROM customers WHERE id = ? FOR UPDATE').get(customerId);
+          if (!cust) {
+            throw Object.assign(new Error("Client introuvable pour le crédit"), { statusCode: 404 });
+          }
+          await db.prepare('UPDATE customers SET debt = debt + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(addedDebt, customerId);
+          let debtDesc = `Facture #${nextInvoice} (Crédit)`;
+          if (paymentMethod === 'check') debtDesc = `Reste de la facture #${nextInvoice} (Chèque)`;
+          else if (paymentMethod === 'mixte') debtDesc = `Facture #${nextInvoice} (Paiement mixte - Reste crédit : ${addedDebt} DH)`;
+          await db.prepare(`
+            INSERT INTO customer_history (id, customer_id, type, amount, description, payment_method)
+            VALUES (?, ?, 'DEBT', ?, ?, 'CREDIT')
+          `).run(uuidv4(), customerId, addedDebt, debtDesc);
+        }
+
+        return { nextInvoice, computedTotal, lowStockAlerts };
       });
-      // Get the created serial number to return it
-      const serial = ((await db.prepare('SELECT invoice_number FROM sales WHERE id = ?').get(saleId)) as any).invoice_number;
-      res.json({ status: "success", id: saleId, invoiceNumber: serial });
+
+      for (const alert of createdInvoiceNumber.lowStockAlerts) {
+        await createNotification('STOCK', 'تنبيه مخزون منخفض / Low Stock Alert', `${alert.name}: Current quantity is ${alert.qty}`);
+      }
+      logActivity(req, 'SALE', 'create', `Nouvelle vente - Facture N° ${createdInvoiceNumber.nextInvoice} - Total : ${createdInvoiceNumber.computedTotal}`);
+      res.json({ status: "success", id: saleId, invoiceNumber: createdInvoiceNumber.nextInvoice });
     } catch (error: any) {
-      res.status(500).json({ status: "error", message: error.message });
+      const code = error?.statusCode || 500;
+      res.status(code).json({ status: "error", message: code < 500 ? error.message : safeErrorMessage(error) });
     }
   });
 
-  app.put("/api/sales/:id/discount", async (req, res) => {
+  app.put("/api/sales/:id/discount", requirePermission('manageInvoices'), validate(schemas.saleDiscountSchema), async (req, res) => {
     try {
       const { id } = req.params;
-      const { discount, staffId } = req.body;
-      
-      const sale = await db.prepare('SELECT * FROM sales WHERE id = ?').get(id) as any;
-      if (!sale) return res.status(404).json({ error: "Sale not found" });
+      const newDiscount = round2(req.body.discount);
+      let invoiceNumber = 0;
+      let discountDiff = 0;
 
-      const oldDiscount = sale.discount || 0;
-      const discountDiff = discount - oldDiscount;
-      
-      if (discountDiff === 0) return res.json({ status: "success" });
-      
-      const newTotal = sale.total - discountDiff;
-      
-      await db.prepare('UPDATE sales SET discount = ?, total = ? WHERE id = ?').run(discount, newTotal, id);
-      
-      // Check if this sale generated debt (either purely 'debt', or 'check' with check_amount < original_total)
-      const originalTotal = sale.total;
-      const isDebt = sale.payment_method === 'debt';
-      const isPartialCheck = sale.payment_method === 'check' && sale.check_amount !== null && sale.check_amount < originalTotal;
-      
-      if ((isDebt || isPartialCheck) && sale.customer_id) {
-        await db.prepare('UPDATE customers SET debt = debt - ? WHERE id = ?').run(discountDiff, sale.customer_id);
-        
-        await db.prepare(`
-          INSERT INTO customer_history (id, customer_id, type, amount, description)
-          VALUES (?, ?, 'PAYMENT', ?, ?)
-        `).run(uuidv4(), sale.customer_id, discountDiff, `Remise ajoutée sur la facture #${sale.invoice_number}`);
+      await db.transaction(async () => {
+        const sale = await db.prepare('SELECT * FROM sales WHERE id = ? FOR UPDATE').get(id) as any;
+        if (!sale) throw Object.assign(new Error("Sale not found"), { statusCode: 404 });
+        invoiceNumber = sale.invoice_number;
+
+        const oldDiscount = round2(Number(sale.discount || 0));
+        const baseSubtotal = round2(
+          sale.subtotal !== null && sale.subtotal !== undefined
+            ? Number(sale.subtotal)
+            : Number(sale.total || 0) + oldDiscount
+        );
+        if (newDiscount < 0 || newDiscount > baseSubtotal + 0.005) {
+          throw Object.assign(new Error(`La remise ne peut pas dépasser le sous-total (${baseSubtotal} DH).`), { statusCode: 400 });
+        }
+
+        discountDiff = round2(newDiscount - oldDiscount);
+        if (Math.abs(discountDiff) < 0.005) return;
+
+        const newTotal = round2(Math.max(0, baseSubtotal - newDiscount));
+        const method = (sale.payment_method || 'cash').toLowerCase();
+        const oldDebtAmount = round2(
+          method === 'debt' && (!sale.debt_amount || Number(sale.debt_amount) === 0)
+            ? Number(sale.total || 0)
+            : Number(sale.debt_amount || 0)
+        );
+        const oldCashAmount = round2(
+          method === 'cash' && (!sale.cash_amount || Number(sale.cash_amount) === 0)
+            ? Number(sale.total || 0)
+            : Number(sale.cash_amount || 0)
+        );
+
+        let debtDelta = 0;
+        let nextDebtAmount = oldDebtAmount;
+        let nextCashAmount = oldCashAmount;
+
+        if (method === 'debt' || method === 'mixte' || (method === 'check' && oldDebtAmount > 0)) {
+          if (discountDiff > 0) {
+            // Reduce debt first up to existing debt_amount, then cash_amount if needed
+            const debtReduction = Math.min(oldDebtAmount, discountDiff);
+            debtDelta = -debtReduction;
+            nextDebtAmount = round2(oldDebtAmount - debtReduction);
+            const remainingReduction = round2(discountDiff - debtReduction);
+            if (remainingReduction > 0 && nextCashAmount > 0) {
+              nextCashAmount = round2(Math.max(0, nextCashAmount - remainingReduction));
+            }
+          } else {
+            // Discount reduced (total increased) -> add back to debt
+            const increase = Math.abs(discountDiff);
+            debtDelta = increase;
+            nextDebtAmount = round2(oldDebtAmount + increase);
+          }
+        } else if (method === 'cash') {
+          nextCashAmount = newTotal;
+        }
+
+        await db.prepare('UPDATE sales SET discount = ?, total = ?, debt_amount = ?, cash_amount = ? WHERE id = ?')
+          .run(newDiscount, newTotal, nextDebtAmount, nextCashAmount, id);
+
+        if (sale.customer_id && Math.abs(debtDelta) > 0.005) {
+          await db.prepare('UPDATE customers SET debt = debt + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(debtDelta, sale.customer_id);
+          await db.prepare(`
+            INSERT INTO customer_history (id, customer_id, type, amount, description, payment_method)
+            VALUES (?, ?, ?, ?, ?, 'ADJUSTMENT')
+          `).run(
+            uuidv4(),
+            sale.customer_id,
+            debtDelta < 0 ? 'PAYMENT' : 'DEBT',
+            Math.abs(debtDelta),
+            `Ajustement remise sur la facture #${sale.invoice_number}`
+          );
+        }
+      });
+
+      if (Math.abs(discountDiff) >= 0.005) {
+        logActivity(req, 'SALE', 'update', `Remise ajustée de ${discountDiff} DH sur la facture N° ${invoiceNumber}`);
       }
-      logActivity(req, 'SALE', 'update', `Remise de ${discountDiff} ajoutée à la facture N° ${sale.invoice_number}`, staffId || 'System', 'Staff');
-      
       res.json({ status: "success" });
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      const code = e?.statusCode || 500;
+      res.status(code).json({ status: "error", message: code < 500 ? e.message : safeErrorMessage(e) });
     }
   });
 
   app.delete("/api/sales/:id", async (req, res) => {
     try {
       const { id } = req.params;
-
-      // --- Security Check: Only Admin or users with explicit cancelInvoices permission ---
       const caller = (req as any).user;
       const isAuthorized = isAdminUser(req) || Boolean(caller?.permissions?.cancelInvoices);
 
@@ -2514,33 +3221,37 @@ async function startServer() {
         });
       }
 
-      const sale = await db.prepare('SELECT * FROM sales WHERE id = ?').get(id) as any;
-      if (!sale) return res.status(404).json({ status: "error", message: "Vente introuvable" });
-
-      const items = await db.prepare('SELECT * FROM sale_items WHERE sale_id = ?').all(id) as any[];
+      const verifiedActor = caller?.userId || caller?.username || 'admin';
+      let cancelledSale: any = null;
 
       await db.transaction(async (client) => {
-        // 1. Restituer le stock de chaque produit
+        // Lock sale inside transaction to prevent double-cancellation race condition
+        const saleRes = await client.query('SELECT * FROM sales WHERE id = $1 FOR UPDATE', [id]);
+        const sale = saleRes.rows[0];
+        if (!sale) {
+          throw Object.assign(new Error("Vente introuvable"), { statusCode: 404 });
+        }
+        cancelledSale = sale;
+
+        const itemsRes = await client.query('SELECT * FROM sale_items WHERE sale_id = $1', [id]);
+        const items = itemsRes.rows;
+
+        // 1. Restore stock & insert exact-cost FIFO lots so cost_price is preserved accurately
         for (const item of items) {
           if (item.product_id) {
-            const qty = Number(item.qty || 0);
-            await client.query('UPDATE products SET qty = qty + $1 WHERE id = $2', [qty, item.product_id]);
+            const qty = round3(Number(item.qty || 0));
+            const itemCost = round2(Number(item.cost_price || 0));
+            const prodRes = await client.query('SELECT supplier, supplier_id FROM products WHERE id = $1 FOR UPDATE', [item.product_id]);
+            const prod = prodRes.rows[0];
 
-            // Mettre à jour le dernier lot dans product_lots
-            const lotRes = await client.query(
-              'SELECT id FROM product_lots WHERE product_id = $1 ORDER BY created_at DESC LIMIT 1',
-              [item.product_id]
+            await client.query('UPDATE products SET qty = qty + $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [qty, item.product_id]);
+
+            await client.query(
+              'INSERT INTO product_lots (id, product_id, qty, cost_price, supplier, supplier_id, created_at) VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP)',
+              [uuidv4(), item.product_id, qty, itemCost, prod?.supplier || null, prod?.supplier_id || null]
             );
-            if (lotRes.rows.length > 0) {
-              await client.query('UPDATE product_lots SET qty = qty + $1 WHERE id = $2', [qty, lotRes.rows[0].id]);
-            } else {
-              await client.query(
-                'INSERT INTO product_lots (id, product_id, qty, cost_price, created_at) VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)',
-                [uuidv4(), item.product_id, qty, item.cost_price || 0]
-              );
-            }
+            await syncProductWac(item.product_id);
 
-            // Enregistrer le mouvement de stock entrant (annulation)
             await client.query(
               `INSERT INTO stock_movements (id, product_id, product_name, type, quantity, reason, actor, cost_price, timestamp)
                VALUES ($1, $2, $3, 'in', $4, $5, $6, $7, CURRENT_TIMESTAMP)`,
@@ -2550,375 +3261,1175 @@ async function startServer() {
                 item.name,
                 qty,
                 `Annulation Facture #${sale.invoice_number}`,
-                sale.staff_id || 'system',
-                item.cost_price || 0
+                verifiedActor,
+                itemCost
               ]
             );
           }
         }
 
-        // 2. Déduire la dette client si la facture était à crédit
-        if (sale.customer_id && Number(sale.debt_amount) > 0) {
+        // 2. Compute true debt to reverse (handles legacy debt sales with debt_amount=0 AND bounced checks!)
+        const method = (sale.payment_method || 'cash').toLowerCase();
+        let debtToReverse = round2(Number(sale.debt_amount || 0));
+        if (method === 'debt' && debtToReverse <= 0) {
+          debtToReverse = round2(Number(sale.total || 0));
+        } else if (method === 'check' && debtToReverse <= 0 && sale.check_amount !== null && Number(sale.check_amount) < Number(sale.total)) {
+          debtToReverse = round2(Number(sale.total) - Number(sale.check_amount));
+        }
+        // Note: if check already bounced under the new status endpoint, debt_amount already includes checkVal;
+        // for legacy bounced checks where debt_amount wasn't incremented, also cover checkVal if debtToReverse < total.
+        const st = (sale.check_status || 'PENDING').toUpperCase();
+        if ((st === 'REJECTED' || st === 'BOUNCED') && method === 'check' && debtToReverse < Number(sale.total || 0)) {
+          debtToReverse = round2(Number(sale.total || 0));
+        }
+
+        // Do NOT clamp with GREATEST(0, ...) — if customer already paid, cancelling gives them credit!
+        if (sale.customer_id && debtToReverse > 0.005) {
           await client.query(
-            'UPDATE customers SET debt = GREATEST(0, debt - $1), updated_at = CURRENT_TIMESTAMP WHERE id = $2',
-            [Number(sale.debt_amount), sale.customer_id]
+            'UPDATE customers SET debt = debt - $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+            [debtToReverse, sale.customer_id]
           );
           await client.query(
-            `INSERT INTO customer_history (id, customer_id, type, amount, description, date)
-             VALUES ($1, $2, 'DEBT_REDUCTION', $3, $4, CURRENT_TIMESTAMP)`,
-            [uuidv4(), sale.customer_id, Number(sale.debt_amount), `Annulation Facture #${sale.invoice_number}`]
+            `INSERT INTO customer_history (id, customer_id, type, amount, description, payment_method, date)
+             VALUES ($1, $2, 'PAYMENT', $3, $4, 'CANCEL', CURRENT_TIMESTAMP)`,
+            [uuidv4(), sale.customer_id, debtToReverse, `Annulation Facture #${sale.invoice_number}`]
           );
         }
 
-        // 3. Supprimer les lignes et la facture
+        // 3. Delete line items and sale
         await client.query('DELETE FROM sale_items WHERE sale_id = $1', [id]);
         await client.query('DELETE FROM sales WHERE id = $1', [id]);
       });
 
-      logActivity(req, 'SALE', 'delete', `Annulation et suppression de la facture N° ${sale.invoice_number} (Total : ${sale.total} DH) - Stock réintégré`, sale.staff_id || 'admin', 'Admin');
-
-      res.json({ status: "success", message: `Facture N° ${sale.invoice_number} annulée et stock restitué avec succès` });
+      logActivity(req, 'SALE', 'delete', `Annulation et suppression de la facture N° ${cancelledSale.invoice_number} (Total : ${cancelledSale.total} DH) - Stock réintégré`);
+      res.json({ status: "success", message: `Facture N° ${cancelledSale.invoice_number} annulée et stock restitué avec succès` });
     } catch (e: any) {
       console.error("Erreur lors de l'annulation de la vente:", e);
-      res.status(500).json({ status: "error", message: e.message });
+      const code = e?.statusCode || 500;
+      res.status(code).json({ status: "error", message: code < 500 ? e.message : safeErrorMessage(e) });
     }
   });
 
-    // --- Stats API ---
+  // --- Stats API ---
   app.get("/api/stats", async (req, res) => {
     try {
-    const totalSales = ((await db.prepare('SELECT COALESCE((SELECT SUM(total) FROM sales), 0) - COALESCE((SELECT SUM(total_refund) FROM customer_returns), 0) as total').get()) as any).total || 0;
-    const transactions = ((await db.prepare('SELECT COUNT(*) as count FROM sales').get()) as any).count || 0;
-    const totalStock = ((await db.prepare('SELECT SUM(qty) as total FROM products').get()) as any).total || 0;
-    const inventoryValue = ((await db.prepare('SELECT SUM(cost_price * qty) as total FROM products').get()) as any).total || 0;
-    const expectedProfit = ((await db.prepare('SELECT SUM((price - cost_price) * qty) as total FROM products').get()) as any).total || 0;
-    const activeSuppliers = ((await db.prepare('SELECT COUNT(DISTINCT supplier) as count FROM products WHERE supplier IS NOT NULL').get()) as any).count || 0;
-    const outstandingDebt = ((await db.prepare('SELECT SUM(debt) as total FROM customers').get()) as any).total || 0;
-    const supplierDebt = ((await db.prepare('SELECT SUM(debt) as total FROM suppliers').get()) as any).total || 0;
+      const canSeeProfits = hasPermission(req, 'profits') || hasPermission(req, 'financialsProfits');
+      const canSeeInventory = hasPermission(req, 'financialsInventory') || hasPermission(req, 'viewCostPrice');
+      const canSeeSupplierDebt = hasPermission(req, 'viewSupplierDebtAmount');
 
-    const damagesRow = await db.prepare("SELECT COALESCE(SUM(quantity * cost_price), 0) as total_loss, COUNT(*) as count, COALESCE(SUM(quantity), 0) as total_qty FROM stock_movements WHERE type = 'out' AND reason LIKE '[DAMAGE]%'").get() as any;
-    const totalDamagesLoss = Number(damagesRow?.total_loss) || 0;
-    const damagesCount = Number(damagesRow?.count) || 0;
-    const damagesTotalQty = Number(damagesRow?.total_qty) || 0;
+      const TZ_TODAY = "(CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Casablanca')::date";
+      const TZ_SALE_DATE = "(s.date AT TIME ZONE 'Africa/Casablanca')::date";
+      const TZ_DATE = "(date AT TIME ZONE 'Africa/Casablanca')::date";
 
-    const getBreakdown = async (dateConditionItem: string, dateConditionSale: string) => {
-      const profitByMethod = await db.prepare(`
-        SELECT 
-          CASE 
-            WHEN s.payment_method = 'debt' AND COALESCE(c.debt, 0) <= 0 THEN 'cash'
-            WHEN s.payment_method = 'check' AND s.check_status = 'CASHED' THEN 'cash'
-            ELSE s.payment_method
-          END as payment_method,
-          SUM((si.price - COALESCE(si.cost_price, p.cost_price, si.price)) * si.qty) as profit
-        FROM sale_items si 
-        JOIN sales s ON si.sale_id = s.id 
-        LEFT JOIN products p ON si.product_id = p.id 
-        LEFT JOIN customers c ON s.customer_id = c.id
-        ${dateConditionItem}
-        GROUP BY 
-          CASE 
-            WHEN s.payment_method = 'debt' AND COALESCE(c.debt, 0) <= 0 THEN 'cash'
-            WHEN s.payment_method = 'check' AND s.check_status = 'CASHED' THEN 'cash'
-            ELSE s.payment_method
-          END
-      `).all() as any[];
+      const totalSales = round2(Number(((await db.prepare('SELECT COALESCE((SELECT SUM(total) FROM sales), 0) - COALESCE((SELECT SUM(total_refund) FROM customer_returns), 0) as total').get()) as any)?.total || 0));
+      const transactions = parseInt(String(((await db.prepare('SELECT COUNT(*) as count FROM sales').get()) as any)?.count || 0), 10);
+      const totalStock = round3(Number(((await db.prepare('SELECT COALESCE(SUM(GREATEST(qty, 0)), 0) as total FROM products WHERE COALESCE(is_archived, FALSE) = FALSE').get()) as any)?.total || 0));
 
-      const discountByMethod = await db.prepare(`
-        SELECT 
-          CASE 
-            WHEN s.payment_method = 'debt' AND COALESCE(c.debt, 0) <= 0 THEN 'cash'
-            WHEN s.payment_method = 'check' AND s.check_status = 'CASHED' THEN 'cash'
-            ELSE s.payment_method
-          END as payment_method,
-          SUM(s.discount) as discount
-        FROM sales s
-        LEFT JOIN customers c ON s.customer_id = c.id
-        ${dateConditionSale.replace(/WHERE date /g, 'WHERE s.date ')}
-        GROUP BY 
-          CASE 
-            WHEN s.payment_method = 'debt' AND COALESCE(c.debt, 0) <= 0 THEN 'cash'
-            WHEN s.payment_method = 'check' AND s.check_status = 'CASHED' THEN 'cash'
-            ELSE s.payment_method
-          END
-      `).all() as any[];
+      // Value inventory using true FIFO product_lots when available, falling back to products.cost_price (now WAC)
+      const invRow = await db.prepare(`
+        SELECT
+          COALESCE(SUM(
+            CASE
+              WHEN COALESCE(lot_agg.lot_qty, 0) > 0 THEN
+                lot_agg.lot_val + GREATEST(0, p.qty - lot_agg.lot_qty) * COALESCE(p.cost_price, 0)
+              ELSE
+                GREATEST(p.qty, 0) * COALESCE(p.cost_price, 0)
+            END
+          ), 0) as inventory_value,
+          COALESCE(SUM(GREATEST(p.qty, 0) * COALESCE(p.price, 0)), 0) as retail_value
+        FROM products p
+        LEFT JOIN (
+          SELECT product_id, SUM(qty) as lot_qty, SUM(qty * cost_price) as lot_val
+          FROM product_lots
+          WHERE qty > 0
+          GROUP BY product_id
+        ) lot_agg ON p.id = lot_agg.product_id
+        WHERE COALESCE(p.is_archived, FALSE) = FALSE AND p.qty > 0
+      `).get() as any;
 
-      const breakdown = { cash: 0, debt: 0, check: 0, card: 0, remise: 0, total: 0 };
-      
-      profitByMethod.forEach((row) => {
-        const method = (row.payment_method || 'cash').toLowerCase();
-        if (breakdown[method as keyof typeof breakdown] !== undefined) {
-          (breakdown[method as keyof typeof breakdown] as number) += row.profit || 0;
+      const inventoryValue = round2(Number(invRow?.inventory_value || 0));
+      const expectedProfit = round2(Number(invRow?.retail_value || 0) - inventoryValue);
+      const activeSuppliers = parseInt(String(((await db.prepare('SELECT COUNT(DISTINCT supplier) as count FROM products WHERE supplier IS NOT NULL AND supplier != \'\' AND COALESCE(is_archived, FALSE) = FALSE').get()) as any)?.count || 0), 10);
+      const outstandingDebt = round2(Number(((await db.prepare('SELECT COALESCE(SUM(GREATEST(debt, 0)), 0) as total FROM customers').get()) as any)?.total || 0));
+      const supplierDebt = round2(Number(((await db.prepare('SELECT COALESCE(SUM(GREATEST(debt, 0)), 0) as total FROM suppliers').get()) as any)?.total || 0));
+
+      const damagesRow = await db.prepare("SELECT COALESCE(SUM(quantity * cost_price), 0) as total_loss, COUNT(*) as count, COALESCE(SUM(quantity), 0) as total_qty FROM stock_movements WHERE type = 'out' AND reason LIKE '[DAMAGE]%'").get() as any;
+      const totalDamagesLoss = round2(Number(damagesRow?.total_loss || 0));
+      const damagesCount = parseInt(String(damagesRow?.count || 0), 10);
+      const damagesTotalQty = round3(Number(damagesRow?.total_qty || 0));
+
+      // Accurate profit breakdown that INCLUDES mixte sales (proportionally split across cash/check/debt),
+      // respects original payment method (no retroactive flip via c.debt <= 0), and does NOT hide losses!
+      const getBreakdown = async (saleDateFilter: string, returnDateFilter: string) => {
+        const salesRows = await db.prepare(`
+          SELECT
+            LOWER(COALESCE(s.payment_method, 'cash')) as payment_method,
+            COALESCE(s.check_status, 'PENDING') as check_status,
+            COALESCE(s.total, 0) as total,
+            COALESCE(s.discount, 0) as discount,
+            COALESCE(s.cash_amount, 0) as cash_amount,
+            COALESCE(s.check_amount, 0) as check_amount,
+            COALESCE(s.debt_amount, 0) as debt_amount,
+            COALESCE((
+              SELECT SUM((si.price - COALESCE(si.cost_price, p.cost_price, si.price)) * si.qty)
+              FROM sale_items si
+              LEFT JOIN products p ON si.product_id = p.id
+              WHERE si.sale_id = s.id
+            ), 0) as gross_profit
+          FROM sales s
+          ${saleDateFilter}
+        `).all() as any[];
+
+        const breakdown = { cash: 0, debt: 0, check: 0, card: 0, remise: 0, total: 0 };
+
+        for (const row of salesRows) {
+          const method = row.payment_method || 'cash';
+          const disc = Number(row.discount || 0);
+          const netSaleProfit = Number(row.gross_profit || 0) - disc;
+          breakdown.remise += disc;
+
+          if (method === 'mixte') {
+            const cAmt = Math.max(0, Number(row.cash_amount || 0));
+            const chkAmt = Math.max(0, Number(row.check_amount || 0));
+            const dAmt = Math.max(0, Number(row.debt_amount || 0));
+            const denom = cAmt + chkAmt + dAmt;
+            if (denom > 0) {
+              breakdown.cash += netSaleProfit * (cAmt / denom);
+              if (row.check_status === 'CASHED') {
+                breakdown.cash += netSaleProfit * (chkAmt / denom);
+              } else {
+                breakdown.check += netSaleProfit * (chkAmt / denom);
+              }
+              breakdown.debt += netSaleProfit * (dAmt / denom);
+            } else {
+              breakdown.cash += netSaleProfit;
+            }
+          } else if (method === 'check') {
+            const tot = Number(row.total || 0);
+            const chkAmt = row.check_amount !== null && row.check_amount !== undefined && Number(row.check_amount) > 0
+              ? Number(row.check_amount)
+              : tot;
+            const dAmt = Math.max(0, tot - chkAmt);
+            if (tot > 0 && dAmt > 0.005) {
+              const chkRatio = chkAmt / tot;
+              const debtRatio = dAmt / tot;
+              if (row.check_status === 'CASHED') {
+                breakdown.cash += netSaleProfit * chkRatio;
+              } else {
+                breakdown.check += netSaleProfit * chkRatio;
+              }
+              breakdown.debt += netSaleProfit * debtRatio;
+            } else if (row.check_status === 'CASHED') {
+              breakdown.cash += netSaleProfit;
+            } else {
+              breakdown.check += netSaleProfit;
+            }
+          } else if (method === 'debt') {
+            breakdown.debt += netSaleProfit;
+          } else if (method === 'card') {
+            breakdown.card += netSaleProfit;
+          } else {
+            breakdown.cash += netSaleProfit;
+          }
         }
-      });
 
-      discountByMethod.forEach((row) => {
-        const method = (row.payment_method || 'cash').toLowerCase();
-        const discount = row.discount || 0;
-        breakdown.remise += discount;
-        if (breakdown[method as keyof typeof breakdown] !== undefined) {
-          (breakdown[method as keyof typeof breakdown] as number) -= discount;
+        // Deduct customer returns profit loss
+        const returnsByMethod = await db.prepare(`
+          SELECT
+            CASE WHEN LOWER(COALESCE(action, 'debt')) = 'debt' THEN 'debt' ELSE 'cash' END as method,
+            COALESCE(SUM(profit_loss), 0) as profit_loss
+          FROM customer_returns
+          ${returnDateFilter}
+          GROUP BY 1
+        `).all() as any[];
+
+        for (const row of returnsByMethod) {
+          const pLoss = Number(row.profit_loss || 0);
+          if (row.method === 'debt') breakdown.debt -= pLoss;
+          else breakdown.cash -= pLoss;
         }
-      });
 
-      // Deduct customer returns profit from the period breakdown
-      const returnsByMethod = await db.prepare(`
+        breakdown.cash = round2(breakdown.cash);
+        breakdown.debt = round2(breakdown.debt);
+        breakdown.check = round2(breakdown.check);
+        breakdown.card = round2(breakdown.card);
+        breakdown.remise = round2(breakdown.remise);
+        breakdown.total = round2(breakdown.cash + breakdown.debt + breakdown.check + breakdown.card);
+        return breakdown;
+      };
+
+      const dailyProfitBreakdown = await getBreakdown(
+        `WHERE ${TZ_SALE_DATE} = ${TZ_TODAY}`,
+        `WHERE ${TZ_DATE} = ${TZ_TODAY}`
+      );
+      const weeklyProfitBreakdown = await getBreakdown(
+        `WHERE ${TZ_SALE_DATE} >= DATE_TRUNC('week', ${TZ_TODAY})::date`,
+        `WHERE ${TZ_DATE} >= DATE_TRUNC('week', ${TZ_TODAY})::date`
+      );
+      const monthlyProfitBreakdown = await getBreakdown(
+        `WHERE ${TZ_SALE_DATE} >= DATE_TRUNC('month', ${TZ_TODAY})::date`,
+        `WHERE ${TZ_DATE} >= DATE_TRUNC('month', ${TZ_TODAY})::date`
+      );
+      const yearlyProfitBreakdown = await getBreakdown(
+        `WHERE ${TZ_SALE_DATE} >= DATE_TRUNC('year', ${TZ_TODAY})::date`,
+        `WHERE ${TZ_DATE} >= DATE_TRUNC('year', ${TZ_TODAY})::date`
+      );
+      const allTimeProfitBreakdown = await getBreakdown("", "");
+
+      const dailyProfit = dailyProfitBreakdown.total;
+      const weeklyProfit = weeklyProfitBreakdown.total;
+      const monthlyProfit = monthlyProfitBreakdown.total;
+      const yearlyProfit = yearlyProfitBreakdown.total;
+      const totalRealizedProfit = allTimeProfitBreakdown.total;
+
+      // Daily Cash Flow (Trésorerie / Caisse du Jour) — Case-insensitive payment_method + Casablanca timezone
+      const cashSalesTodayRow = await db.prepare(`
         SELECT 
-          CASE 
-            WHEN action = 'debt' THEN 'debt'
-            ELSE 'cash'
-          END as method,
-          COALESCE(SUM(profit_loss), 0) as profit_loss
+          COALESCE(SUM(total), 0) as sales_today,
+          COALESCE(SUM(
+            CASE 
+              WHEN LOWER(COALESCE(payment_method, 'cash')) = 'cash' THEN total 
+              WHEN LOWER(payment_method) = 'mixte' THEN COALESCE(cash_amount, 0) 
+              ELSE 0 
+            END
+          ), 0) as cash_sales_today
+        FROM sales
+        WHERE ${TZ_DATE} = ${TZ_TODAY}
+      `).get() as any;
+
+      const custPaymentsTodayRow = await db.prepare(`
+        SELECT COALESCE(SUM(amount), 0) as total
+        FROM payments
+        WHERE ${TZ_DATE} = ${TZ_TODAY}
+          AND LOWER(COALESCE(payment_method, 'cash')) = 'cash'
+      `).get() as any;
+
+      // Only real cash supplier payments (exclude returns, manual debt adjustments, and check adjustments)
+      const suppPaymentsTodayRow = await db.prepare(`
+        SELECT COALESCE(SUM(amount), 0) as total
+        FROM supplier_history
+        WHERE ${TZ_DATE} = ${TZ_TODAY}
+          AND type = 'PAYMENT'
+          AND LOWER(COALESCE(payment_method, 'cash')) = 'cash'
+          AND COALESCE(description, '') NOT ILIKE 'Returned to Supplier:%'
+          AND COALESCE(description, '') NOT ILIKE 'Manual Debt Adjustment%'
+          AND COALESCE(description, '') NOT ILIKE 'Ajustement Chèque%'
+          AND COALESCE(description, '') NOT ILIKE 'Product deleted%'
+      `).get() as any;
+
+      const allReturnsTodayRow = await db.prepare(`
+        SELECT
+          COALESCE(SUM(total_refund), 0) as total_all,
+          COALESCE(SUM(CASE WHEN LOWER(COALESCE(action, 'debt')) != 'debt' THEN total_refund ELSE 0 END), 0) as total_cash
         FROM customer_returns
-        ${dateConditionSale.replace(/WHERE date /g, 'WHERE date ').replace(/s\.date/g, 'date')}
-        GROUP BY action
+        WHERE ${TZ_DATE} = ${TZ_TODAY}
+      `).get() as any;
+
+      const salesToday = round2(Number(cashSalesTodayRow?.sales_today || 0) - Number(allReturnsTodayRow?.total_all || 0));
+      const cashSalesToday = round2(Number(cashSalesTodayRow?.cash_sales_today || 0));
+      const customerPaymentsToday = round2(Number(custPaymentsTodayRow?.total || 0));
+      const supplierPaymentsToday = round2(Number(suppPaymentsTodayRow?.total || 0));
+      const cashReturnsToday = round2(Number(allReturnsTodayRow?.total_cash || 0));
+      const netCashToday = round2(cashSalesToday + customerPaymentsToday - supplierPaymentsToday - cashReturnsToday);
+
+      const dailyCashFlow = {
+        salesToday,
+        cashSalesToday,
+        customerPaymentsToday,
+        supplierPaymentsToday,
+        cashReturnsToday,
+        netCashToday
+      };
+
+      // Last 30 days sales & profit trend (deducting daily customer returns!)
+      const last30DaysData = await db.prepare(`
+        SELECT TO_CHAR(${TZ_SALE_DATE}, 'YYYY-MM-DD') as date, 
+               COALESCE(SUM(s.total), 0) as amount,
+               COALESCE(SUM(s.discount), 0) as discount
+        FROM sales s
+        WHERE ${TZ_SALE_DATE} >= ${TZ_TODAY} - INTERVAL '29 days'
+        GROUP BY 1
+        ORDER BY 1 ASC
       `).all() as any[];
 
-      returnsByMethod.forEach((row) => {
-        const method = (row.method || 'cash').toLowerCase();
-        const pLoss = Number(row.profit_loss) || 0;
-        if (breakdown[method as keyof typeof breakdown] !== undefined) {
-          (breakdown[method as keyof typeof breakdown] as number) -= pLoss;
-        }
-      });
+      const last30DaysProfitData = await db.prepare(`
+        SELECT TO_CHAR(${TZ_SALE_DATE}, 'YYYY-MM-DD') as date,
+               COALESCE(SUM((si.price - COALESCE(si.cost_price, p.cost_price, si.price)) * si.qty), 0) as gross_profit
+        FROM sale_items si
+        JOIN sales s ON si.sale_id = s.id
+        LEFT JOIN products p ON si.product_id = p.id
+        WHERE ${TZ_SALE_DATE} >= ${TZ_TODAY} - INTERVAL '29 days'
+        GROUP BY 1
+      `).all() as any[];
 
-      breakdown.total = Math.max(0, breakdown.cash + breakdown.debt + breakdown.check + breakdown.card);
-      return breakdown;
+      const last30DaysReturnsData = await db.prepare(`
+        SELECT TO_CHAR(${TZ_DATE}, 'YYYY-MM-DD') as date,
+               COALESCE(SUM(total_refund), 0) as total_refund,
+               COALESCE(SUM(profit_loss), 0) as profit_loss
+        FROM customer_returns
+        WHERE ${TZ_DATE} >= ${TZ_TODAY} - INTERVAL '29 days'
+        GROUP BY 1
+      `).all() as any[];
+
+      // Build Casablanca calendar date labels matching SQL TO_CHAR
+      const casablancaFormatter = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Casablanca' });
+      const last30Days: any[] = [];
+      for (let i = 29; i >= 0; i--) {
+        const d = new Date(Date.now() - i * 86400000);
+        const dateStr = casablancaFormatter.format(d); // YYYY-MM-DD in Africa/Casablanca
+        const [, mm, dd] = dateStr.split('-');
+        const found = last30DaysData.find((row) => row.date === dateStr);
+        const foundProf = last30DaysProfitData.find((row) => row.date === dateStr);
+        const foundRet = last30DaysReturnsData.find((row) => row.date === dateStr);
+        const grossProf = Number(foundProf?.gross_profit || 0);
+        const disc = Number(found?.discount || 0);
+        const retAmt = Number(foundRet?.total_refund || 0);
+        const retProf = Number(foundRet?.profit_loss || 0);
+        last30Days.push({
+          date: `${parseInt(dd, 10)}/${parseInt(mm, 10)}`,
+          amount: round2(Number(found?.amount || 0) - retAmt),
+          profit: round2(grossProf - disc - retProf)
+        });
+      }
+
+      const last7Days = last30Days.slice(-7);
+
+      // Previous 7 days & previous 30 days totals (net of returns)
+      const prev7DaysRow = await db.prepare(`
+        SELECT
+          COALESCE((SELECT SUM(total) FROM sales WHERE ${TZ_DATE} >= ${TZ_TODAY} - INTERVAL '13 days' AND ${TZ_DATE} < ${TZ_TODAY} - INTERVAL '6 days'), 0)
+          - COALESCE((SELECT SUM(total_refund) FROM customer_returns WHERE ${TZ_DATE} >= ${TZ_TODAY} - INTERVAL '13 days' AND ${TZ_DATE} < ${TZ_TODAY} - INTERVAL '6 days'), 0) as total
+      `).get() as any;
+      const prev7DaysTotal = round2(Number(prev7DaysRow?.total || 0));
+
+      const prev30DaysRow = await db.prepare(`
+        SELECT
+          COALESCE((SELECT SUM(total) FROM sales WHERE ${TZ_DATE} >= ${TZ_TODAY} - INTERVAL '59 days' AND ${TZ_DATE} < ${TZ_TODAY} - INTERVAL '29 days'), 0)
+          - COALESCE((SELECT SUM(total_refund) FROM customer_returns WHERE ${TZ_DATE} >= ${TZ_TODAY} - INTERVAL '59 days' AND ${TZ_DATE} < ${TZ_TODAY} - INTERVAL '29 days'), 0) as total
+      `).get() as any;
+      const prev30DaysTotal = round2(Number(prev30DaysRow?.total || 0));
+
+      // Top Selling Products (All time, 7 days, 30 days)
+      const topProductsList = await db.prepare(`
+        SELECT p.id, p.name, SUM(si.qty) as qty,
+               COALESCE(SUM(si.qty * si.price), 0) as total_revenue,
+               ROUND(CAST(COALESCE(SUM(si.qty * si.price), 0) / NULLIF(SUM(si.qty), 0) AS numeric), 2) as avg_price,
+               MAX(p.price) as price
+        FROM sale_items si
+        JOIN products p ON si.product_id = p.id
+        GROUP BY p.id, p.name
+        ORDER BY qty DESC
+        LIMIT 5
+      `).all();
+
+      const topProducts7Days = await db.prepare(`
+        SELECT p.id, p.name, SUM(si.qty) as qty,
+               COALESCE(SUM(si.qty * si.price), 0) as total_revenue,
+               ROUND(CAST(COALESCE(SUM(si.qty * si.price), 0) / NULLIF(SUM(si.qty), 0) AS numeric), 2) as avg_price,
+               MAX(p.price) as price
+        FROM sale_items si
+        JOIN sales s ON si.sale_id = s.id
+        JOIN products p ON si.product_id = p.id
+        WHERE ${TZ_SALE_DATE} >= ${TZ_TODAY} - INTERVAL '6 days'
+        GROUP BY p.id, p.name
+        ORDER BY qty DESC
+        LIMIT 5
+      `).all();
+
+      const topProducts30Days = await db.prepare(`
+        SELECT p.id, p.name, SUM(si.qty) as qty,
+               COALESCE(SUM(si.qty * si.price), 0) as total_revenue,
+               ROUND(CAST(COALESCE(SUM(si.qty * si.price), 0) / NULLIF(SUM(si.qty), 0) AS numeric), 2) as avg_price,
+               MAX(p.price) as price
+        FROM sale_items si
+        JOIN sales s ON si.sale_id = s.id
+        JOIN products p ON si.product_id = p.id
+        WHERE ${TZ_SALE_DATE} >= ${TZ_TODAY} - INTERVAL '29 days'
+        GROUP BY p.id, p.name
+        ORDER BY qty DESC
+        LIMIT 5
+      `).all();
+
+      // Dormant Stock (No sales in last 90 days — fixed HAVING condition & excludes archived products!)
+      const dormantStockList = await db.prepare(`
+        SELECT p.id, p.name, p.qty, p.cost_price, ROUND((p.qty * p.cost_price)::numeric, 2) as total_value
+        FROM products p
+        LEFT JOIN sale_items si ON p.id = si.product_id 
+        LEFT JOIN sales s ON si.sale_id = s.id AND ${TZ_SALE_DATE} >= ${TZ_TODAY} - INTERVAL '90 days'
+        WHERE p.qty > 0 AND COALESCE(p.is_archived, FALSE) = FALSE
+        GROUP BY p.id, p.name, p.qty, p.cost_price
+        HAVING COALESCE(SUM(CASE WHEN s.id IS NOT NULL THEN si.qty ELSE 0 END), 0) = 0
+        ORDER BY total_value DESC
+        LIMIT 5
+      `).all();
+
+      // Global Payment Methods Breakdown — Accurate mixte splitting, excludes bounced checks (no double-counting!), deducts cash returns
+      const salesBreakRow = await db.prepare(`
+        SELECT
+          COALESCE(SUM(CASE
+            WHEN LOWER(COALESCE(payment_method, 'cash')) = 'cash' THEN total
+            WHEN LOWER(payment_method) = 'mixte' THEN COALESCE(cash_amount, 0)
+            ELSE 0
+          END), 0) as cash_sales,
+          COALESCE(SUM(CASE
+            WHEN LOWER(payment_method) = 'card' THEN total
+            ELSE 0
+          END), 0) as card_sales,
+          COALESCE(SUM(CASE
+            WHEN LOWER(payment_method) = 'check' AND UPPER(COALESCE(check_status, 'PENDING')) NOT IN ('REJECTED', 'BOUNCED')
+              THEN COALESCE(check_amount, total)
+            WHEN LOWER(payment_method) = 'mixte' AND UPPER(COALESCE(check_status, 'PENDING')) NOT IN ('REJECTED', 'BOUNCED')
+              THEN COALESCE(check_amount, 0)
+            ELSE 0
+          END), 0) as check_sales
+        FROM sales
+      `).get() as any;
+
+      const paymentsBreakRow = await db.prepare(`
+        SELECT
+          COALESCE(SUM(CASE WHEN LOWER(COALESCE(payment_method, 'cash')) = 'cash' THEN amount ELSE 0 END), 0) as cash_pay,
+          COALESCE(SUM(CASE WHEN LOWER(payment_method) = 'card' THEN amount ELSE 0 END), 0) as card_pay,
+          COALESCE(SUM(CASE
+            WHEN LOWER(payment_method) = 'check' AND UPPER(COALESCE(check_status, 'PENDING')) NOT IN ('REJECTED', 'BOUNCED')
+              THEN amount
+            ELSE 0
+          END), 0) as check_pay
+        FROM payments
+      `).get() as any;
+
+      const totalCashReturnsRow = await db.prepare(`
+        SELECT COALESCE(SUM(total_refund), 0) as total
+        FROM customer_returns
+        WHERE LOWER(COALESCE(action, 'debt')) != 'debt'
+      `).get() as any;
+
+      const pmCash = round2(Math.max(0, Number(salesBreakRow?.cash_sales || 0) + Number(paymentsBreakRow?.cash_pay || 0) - Number(totalCashReturnsRow?.total || 0)));
+      const pmCard = round2(Number(salesBreakRow?.card_sales || 0) + Number(paymentsBreakRow?.card_pay || 0));
+      const pmCheck = round2(Number(salesBreakRow?.check_sales || 0) + Number(paymentsBreakRow?.check_pay || 0));
+      const pmDebt = outstandingDebt;
+      const paymentMethodsBreakdown = {
+        cash: pmCash,
+        card: pmCard,
+        check: pmCheck,
+        debt: pmDebt,
+        total: round2(pmCash + pmCard + pmCheck + pmDebt)
+      };
+
+      const emptyBreakdown = { cash: 0, debt: 0, check: 0, card: 0, remise: 0, total: 0 };
+
+      res.json(toCamel({
+        totalSales,
+        transactions,
+        totalStock,
+        inventoryValue: canSeeInventory ? inventoryValue : 0,
+        expectedProfit: canSeeProfits ? expectedProfit : 0,
+        activeSuppliers,
+        outstandingDebt,
+        supplierDebt: canSeeSupplierDebt ? supplierDebt : 0,
+        dailyProfit: canSeeProfits ? dailyProfit : 0,
+        weeklyProfit: canSeeProfits ? weeklyProfit : 0,
+        monthlyProfit: canSeeProfits ? monthlyProfit : 0,
+        yearlyProfit: canSeeProfits ? yearlyProfit : 0,
+        totalRealizedProfit: canSeeProfits ? totalRealizedProfit : 0,
+        dailyCashFlow,
+        dailyProfitBreakdown: canSeeProfits ? dailyProfitBreakdown : emptyBreakdown,
+        weeklyProfitBreakdown: canSeeProfits ? weeklyProfitBreakdown : emptyBreakdown,
+        monthlyProfitBreakdown: canSeeProfits ? monthlyProfitBreakdown : emptyBreakdown,
+        yearlyProfitBreakdown: canSeeProfits ? yearlyProfitBreakdown : emptyBreakdown,
+        paymentMethodsBreakdown,
+        last7Days: canSeeProfits ? last7Days : last7Days.map((d) => ({ ...d, profit: 0 })),
+        last30Days: canSeeProfits ? last30Days : last30Days.map((d) => ({ ...d, profit: 0 })),
+        topProductsList,
+        topProducts7Days,
+        topProducts30Days,
+        dormantStockList: canSeeInventory ? dormantStockList : [],
+        prev7DaysTotal,
+        prev30DaysTotal,
+        totalDamagesLoss: canSeeInventory ? totalDamagesLoss : 0,
+        damagesCount,
+        damagesTotalQty
+      }));
+    } catch (err: any) {
+      console.error("Stats API error:", err);
+      res.status(500).json({ status: "error", message: safeErrorMessage(err) });
+    }
+  });
+
+  // --- Financial Reports Archive (Monthly & Yearly Archiving System) ---
+  const getCasablancaNow = () => {
+    const formatted = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Casablanca' }).format(new Date());
+    const [yStr, mStr, dStr] = formatted.split('-');
+    return {
+      year: parseInt(yStr, 10),
+      month: parseInt(mStr, 10),
+      day: parseInt(dStr, 10),
+      dateStr: formatted
     };
+  };
 
-    const dailyProfitBreakdown = await getBreakdown("WHERE s.date >= CURRENT_DATE", "WHERE date >= CURRENT_DATE");
-    const weeklyProfitBreakdown = await getBreakdown("WHERE s.date >= DATE_TRUNC('week', CURRENT_DATE)", "WHERE date >= DATE_TRUNC('week', CURRENT_DATE)");
-    const monthlyProfitBreakdown = await getBreakdown("WHERE s.date >= DATE_TRUNC('month', CURRENT_DATE)", "WHERE date >= DATE_TRUNC('month', CURRENT_DATE)");
-    const yearlyProfitBreakdown = await getBreakdown("WHERE s.date >= DATE_TRUNC('year', CURRENT_DATE)", "WHERE date >= DATE_TRUNC('year', CURRENT_DATE)");
-    const allTimeProfitBreakdown = await getBreakdown("", "");
-
-    const dailyProfit = dailyProfitBreakdown.total;
-    const weeklyProfit = weeklyProfitBreakdown.total;
-    const monthlyProfit = monthlyProfitBreakdown.total;
-    const yearlyProfit = yearlyProfitBreakdown.total;
-    const totalRealizedProfit = allTimeProfitBreakdown.total;
-
-    // Daily Cash Flow (Trésorerie / Caisse du Jour)
-    const cashSalesTodayRow = await db.prepare(`
-      SELECT 
-        COALESCE(SUM(total), 0) as sales_today,
-        COALESCE(SUM(
-          CASE 
-            WHEN payment_method = 'cash' THEN total 
-            WHEN payment_method = 'mixte' THEN COALESCE(cash_amount, 0) 
-            ELSE 0 
-          END
-        ), 0) as cash_sales_today
-      FROM sales
-      WHERE date >= CURRENT_DATE
-    `).get() as any;
-
-    const custPaymentsTodayRow = await db.prepare(`
-      SELECT COALESCE(SUM(amount), 0) as total
-      FROM payments
-      WHERE date >= CURRENT_DATE AND (payment_method = 'cash' OR payment_method IS NULL)
-    `).get() as any;
-
-    const suppPaymentsTodayRow = await db.prepare(`
-      SELECT COALESCE(SUM(amount), 0) as total
-      FROM supplier_history
-      WHERE date >= CURRENT_DATE AND type = 'PAYMENT' AND (payment_method = 'cash' OR payment_method IS NULL)
-    `).get() as any;
-
-    const cashReturnsTodayRow = await db.prepare(`
-      SELECT COALESCE(SUM(total_refund), 0) as total
-      FROM customer_returns
-      WHERE date >= CURRENT_DATE AND action != 'debt'
-    `).get() as any;
-
-    const salesToday = Number(cashSalesTodayRow?.sales_today) || 0;
-    const cashSalesToday = Number(cashSalesTodayRow?.cash_sales_today) || 0;
-    const customerPaymentsToday = Number(custPaymentsTodayRow?.total) || 0;
-    const supplierPaymentsToday = Number(suppPaymentsTodayRow?.total) || 0;
-    const cashReturnsToday = Number(cashReturnsTodayRow?.total) || 0;
-    const netCashToday = cashSalesToday + customerPaymentsToday - supplierPaymentsToday - cashReturnsToday;
-
-    const dailyCashFlow = {
-      salesToday,
-      cashSalesToday,
-      customerPaymentsToday,
-      supplierPaymentsToday,
-      cashReturnsToday,
-      netCashToday
+  const getPeriodDateBounds = (periodType: 'monthly' | 'yearly', year: number, month?: number | null) => {
+    if (periodType === 'monthly') {
+      const m = Number(month);
+      const startDate = `${year}-${String(m).padStart(2, '0')}-01`;
+      const endDate = m === 12
+        ? `${year + 1}-01-01`
+        : `${year}-${String(m + 1).padStart(2, '0')}-01`;
+      return { startDate, endDate, periodKey: `${year}-${String(m).padStart(2, '0')}`, id: `monthly-${year}-${String(m).padStart(2, '0')}` };
+    }
+    return {
+      startDate: `${year}-01-01`,
+      endDate: `${year + 1}-01-01`,
+      periodKey: `${year}`,
+      id: `yearly-${year}`
     };
+  };
 
-    // Last 30 days sales & profit trend
-    const last30DaysData = await db.prepare(`
-      SELECT TO_CHAR(s.date, 'YYYY-MM-DD') as date, 
-             COALESCE(SUM(s.total), 0) as amount,
-             COALESCE(SUM(s.discount), 0) as discount
+  const computePeriodReport = async (periodType: 'monthly' | 'yearly', year: number, month?: number | null, status: 'final' | 'live' = 'final') => {
+    const { startDate, endDate, periodKey, id } = getPeriodDateBounds(periodType, year, month);
+    const TZ_SALE_DATE = "(s.date AT TIME ZONE 'Africa/Casablanca')::date";
+    const TZ_DATE = "(date AT TIME ZONE 'Africa/Casablanca')::date";
+    const TZ_TS = "(timestamp AT TIME ZONE 'Africa/Casablanca')::date";
+
+    // 1. Fetch all sales in period with gross profit from sale_items
+    const salesRows = await db.prepare(`
+      SELECT
+        LOWER(COALESCE(s.payment_method, 'cash')) as payment_method,
+        COALESCE(s.check_status, 'PENDING') as check_status,
+        COALESCE(s.total, 0) as total,
+        COALESCE(s.discount, 0) as discount,
+        COALESCE(s.cash_amount, 0) as cash_amount,
+        COALESCE(s.check_amount, 0) as check_amount,
+        COALESCE(s.debt_amount, 0) as debt_amount,
+        COALESCE((
+          SELECT SUM((si.price - COALESCE(si.cost_price, p.cost_price, si.price)) * si.qty)
+          FROM sale_items si
+          LEFT JOIN products p ON si.product_id = p.id
+          WHERE si.sale_id = s.id
+        ), 0) as gross_profit
       FROM sales s
-      WHERE s.date >= CURRENT_DATE - INTERVAL '29 days'
-      GROUP BY TO_CHAR(s.date, 'YYYY-MM-DD')
-      ORDER BY date ASC
-    `).all() as any[];
+      WHERE ${TZ_SALE_DATE} >= ?::date AND ${TZ_SALE_DATE} < ?::date
+    `).all(startDate, endDate) as any[];
 
-    const last30DaysProfitData = await db.prepare(`
-      SELECT TO_CHAR(s.date, 'YYYY-MM-DD') as date,
-             COALESCE(SUM((si.price - COALESCE(si.cost_price, p.cost_price, si.price)) * si.qty), 0) as gross_profit
+    let grossSales = 0;
+    let totalDiscount = 0;
+    let cashSales = 0;
+    let cardSales = 0;
+    let checkSales = 0;
+    let debtSales = 0;
+    const profitBreakdown = { cash: 0, debt: 0, check: 0, card: 0, remise: 0, total: 0 };
+
+    for (const row of salesRows) {
+      const method = row.payment_method || 'cash';
+      const tot = Number(row.total || 0);
+      const disc = Number(row.discount || 0);
+      const netSaleProfit = Number(row.gross_profit || 0) - disc;
+      const checkSt = String(row.check_status || 'PENDING').toUpperCase();
+
+      grossSales += tot;
+      totalDiscount += disc;
+      profitBreakdown.remise += disc;
+
+      if (method === 'mixte') {
+        const cAmt = Math.max(0, Number(row.cash_amount || 0));
+        const chkAmt = Math.max(0, Number(row.check_amount || 0));
+        const dAmt = Math.max(0, Number(row.debt_amount || 0));
+        cashSales += cAmt;
+        if (checkSt !== 'REJECTED' && checkSt !== 'BOUNCED') checkSales += chkAmt;
+        debtSales += dAmt;
+
+        const denom = cAmt + chkAmt + dAmt;
+        if (denom > 0) {
+          profitBreakdown.cash += netSaleProfit * (cAmt / denom);
+          if (checkSt === 'CASHED') profitBreakdown.cash += netSaleProfit * (chkAmt / denom);
+          else profitBreakdown.check += netSaleProfit * (chkAmt / denom);
+          profitBreakdown.debt += netSaleProfit * (dAmt / denom);
+        } else {
+          profitBreakdown.cash += netSaleProfit;
+        }
+      } else if (method === 'check') {
+        const chkAmt = row.check_amount !== null && row.check_amount !== undefined && Number(row.check_amount) > 0
+          ? Number(row.check_amount)
+          : tot;
+        const dAmt = Math.max(0, tot - chkAmt);
+        if (checkSt !== 'REJECTED' && checkSt !== 'BOUNCED') checkSales += chkAmt;
+        debtSales += dAmt;
+
+        if (tot > 0 && dAmt > 0.005) {
+          const chkRatio = chkAmt / tot;
+          const debtRatio = dAmt / tot;
+          if (checkSt === 'CASHED') profitBreakdown.cash += netSaleProfit * chkRatio;
+          else profitBreakdown.check += netSaleProfit * chkRatio;
+          profitBreakdown.debt += netSaleProfit * debtRatio;
+        } else if (checkSt === 'CASHED') {
+          profitBreakdown.cash += netSaleProfit;
+        } else {
+          profitBreakdown.check += netSaleProfit;
+        }
+      } else if (method === 'debt') {
+        debtSales += tot;
+        profitBreakdown.debt += netSaleProfit;
+      } else if (method === 'card') {
+        cardSales += tot;
+        profitBreakdown.card += netSaleProfit;
+      } else {
+        cashSales += tot;
+        profitBreakdown.cash += netSaleProfit;
+      }
+    }
+
+    // 2. Customer returns in period
+    const returnsRows = await db.prepare(`
+      SELECT
+        CASE WHEN LOWER(COALESCE(action, 'debt')) = 'debt' THEN 'debt' ELSE 'cash' END as method,
+        COUNT(*) as count,
+        COALESCE(SUM(total_refund), 0) as total_refund,
+        COALESCE(SUM(profit_loss), 0) as profit_loss
+      FROM customer_returns
+      WHERE ${TZ_DATE} >= ?::date AND ${TZ_DATE} < ?::date
+      GROUP BY 1
+    `).all(startDate, endDate) as any[];
+
+    let totalReturns = 0;
+    let cashReturns = 0;
+    let returnsCount = 0;
+    for (const r of returnsRows) {
+      const ref = Number(r.total_refund || 0);
+      const pLoss = Number(r.profit_loss || 0);
+      totalReturns += ref;
+      returnsCount += parseInt(String(r.count || 0), 10);
+      if (r.method === 'debt') {
+        profitBreakdown.debt -= pLoss;
+      } else {
+        cashReturns += ref;
+        profitBreakdown.cash -= pLoss;
+      }
+    }
+
+    profitBreakdown.cash = round2(profitBreakdown.cash);
+    profitBreakdown.debt = round2(profitBreakdown.debt);
+    profitBreakdown.check = round2(profitBreakdown.check);
+    profitBreakdown.card = round2(profitBreakdown.card);
+    profitBreakdown.remise = round2(profitBreakdown.remise);
+    profitBreakdown.total = round2(profitBreakdown.cash + profitBreakdown.debt + profitBreakdown.check + profitBreakdown.card);
+
+    grossSales = round2(grossSales);
+    totalReturns = round2(totalReturns);
+    totalDiscount = round2(totalDiscount);
+    const totalRevenue = round2(grossSales - totalReturns);
+    const transactionsCount = salesRows.length;
+    const netProfit = profitBreakdown.total;
+    const profitMargin = totalRevenue > 0 ? round2((netProfit / totalRevenue) * 100) : 0;
+    const avgBasket = transactionsCount > 0 ? round2(totalRevenue / transactionsCount) : 0;
+
+    // 3. Customer payments & Supplier payments in period
+    const custPayRow = await db.prepare(`
+      SELECT
+        COALESCE(SUM(amount), 0) as total_all,
+        COALESCE(SUM(CASE WHEN LOWER(COALESCE(payment_method, 'cash')) = 'cash' THEN amount ELSE 0 END), 0) as total_cash
+      FROM payments
+      WHERE ${TZ_DATE} >= ?::date AND ${TZ_DATE} < ?::date
+    `).get(startDate, endDate) as any;
+
+    const suppPayRow = await db.prepare(`
+      SELECT COALESCE(SUM(amount), 0) as total_cash
+      FROM supplier_history
+      WHERE ${TZ_DATE} >= ?::date AND ${TZ_DATE} < ?::date
+        AND type = 'PAYMENT'
+        AND LOWER(COALESCE(payment_method, 'cash')) = 'cash'
+        AND COALESCE(description, '') NOT ILIKE 'Returned to Supplier:%'
+        AND COALESCE(description, '') NOT ILIKE 'Manual Debt Adjustment%'
+        AND COALESCE(description, '') NOT ILIKE 'Ajustement Chèque%'
+        AND COALESCE(description, '') NOT ILIKE 'Product deleted%'
+    `).get(startDate, endDate) as any;
+
+    const customerPayments = round2(Number(custPayRow?.total_all || 0));
+    const cashCustomerPayments = round2(Number(custPayRow?.total_cash || 0));
+    const supplierPayments = round2(Number(suppPayRow?.total_cash || 0));
+    const netCashFlow = round2(cashSales + cashCustomerPayments - supplierPayments - cashReturns);
+
+    // 4. Damages in period
+    const damagesRow = await db.prepare(`
+      SELECT
+        COALESCE(SUM(quantity * COALESCE(cost_price, 0)), 0) as total_loss,
+        COUNT(*) as count
+      FROM stock_movements
+      WHERE type = 'out'
+        AND reason LIKE '[DAMAGE]%'
+        AND ${TZ_TS} >= ?::date AND ${TZ_TS} < ?::date
+    `).get(startDate, endDate) as any;
+
+    const damagesLoss = round2(Number(damagesRow?.total_loss || 0));
+    const damagesCount = parseInt(String(damagesRow?.count || 0), 10);
+
+    // 5. Top 10 selling products in period
+    const topProducts = (await db.prepare(`
+      SELECT
+        COALESCE(si.product_id, si.name) as id,
+        COALESCE(MAX(p.name), MAX(si.name)) as name,
+        SUM(si.qty) as qty,
+        ROUND(CAST(COALESCE(SUM(si.qty * si.price), 0) AS numeric), 2) as total_revenue,
+        ROUND(CAST(COALESCE(SUM((si.price - COALESCE(si.cost_price, p.cost_price, si.price)) * si.qty), 0) AS numeric), 2) as profit
       FROM sale_items si
       JOIN sales s ON si.sale_id = s.id
       LEFT JOIN products p ON si.product_id = p.id
-      WHERE s.date >= CURRENT_DATE - INTERVAL '29 days'
-      GROUP BY TO_CHAR(s.date, 'YYYY-MM-DD')
-    `).all() as any[];
-    
-    const last30Days: any[] = [];
-    for (let i = 29; i >= 0; i--) {
-      const d = new Date();
-      d.setDate(d.getDate() - i);
-      const dateStr = d.toISOString().split('T')[0];
-      const found = last30DaysData.find((row) => row.date === dateStr);
-      const foundProf = last30DaysProfitData.find((row) => row.date === dateStr);
-      const grossProf = Number(foundProf?.gross_profit) || 0;
-      const disc = Number(found?.discount) || 0;
-      last30Days.push({
-        date: `${d.getDate()}/${d.getMonth() + 1}`,
-        amount: found ? Number(found.amount) : 0,
-        profit: Math.max(0, Math.round((grossProf - disc) * 100) / 100)
-      });
+      WHERE ${TZ_SALE_DATE} >= ?::date AND ${TZ_SALE_DATE} < ?::date
+      GROUP BY COALESCE(si.product_id, si.name)
+      ORDER BY total_revenue DESC
+      LIMIT 10
+    `).all(startDate, endDate) as any[]).map((r) => ({
+      id: r.id,
+      name: r.name,
+      qty: round3(Number(r.qty || 0)),
+      totalRevenue: round2(Number(r.total_revenue || 0)),
+      profit: round2(Number(r.profit || 0))
+    }));
+
+    // 6. Top 5 customers in period
+    const topCustomers = (await db.prepare(`
+      SELECT
+        s.customer_id as id,
+        COALESCE(MAX(c.name), MAX(s.customer_name), 'Client') as name,
+        COUNT(*) as transactions_count,
+        ROUND(CAST(COALESCE(SUM(s.total), 0) AS numeric), 2) as total_spent
+      FROM sales s
+      LEFT JOIN customers c ON s.customer_id = c.id
+      WHERE s.customer_id IS NOT NULL
+        AND ${TZ_SALE_DATE} >= ?::date AND ${TZ_SALE_DATE} < ?::date
+      GROUP BY s.customer_id
+      ORDER BY total_spent DESC
+      LIMIT 5
+    `).all(startDate, endDate) as any[]).map((r) => ({
+      id: r.id,
+      name: r.name,
+      transactionsCount: parseInt(String(r.transactions_count || 0), 10),
+      totalSpent: round2(Number(r.total_spent || 0))
+    }));
+
+    // 7. Monthly breakdown (for yearly reports only)
+    let monthlyBreakdown: any[] | null = null;
+    if (periodType === 'yearly') {
+      const mSales = await db.prepare(`
+        SELECT
+          EXTRACT(MONTH FROM ${TZ_SALE_DATE})::int as m,
+          COUNT(*) as tx_count,
+          COALESCE(SUM(s.total), 0) as gross_sales,
+          COALESCE(SUM(s.discount), 0) as discount
+        FROM sales s
+        WHERE ${TZ_SALE_DATE} >= ?::date AND ${TZ_SALE_DATE} < ?::date
+        GROUP BY 1
+      `).all(startDate, endDate) as any[];
+
+      const mProfit = await db.prepare(`
+        SELECT
+          EXTRACT(MONTH FROM ${TZ_SALE_DATE})::int as m,
+          COALESCE(SUM((si.price - COALESCE(si.cost_price, p.cost_price, si.price)) * si.qty), 0) as gross_profit
+        FROM sale_items si
+        JOIN sales s ON si.sale_id = s.id
+        LEFT JOIN products p ON si.product_id = p.id
+        WHERE ${TZ_SALE_DATE} >= ?::date AND ${TZ_SALE_DATE} < ?::date
+        GROUP BY 1
+      `).all(startDate, endDate) as any[];
+
+      const mReturns = await db.prepare(`
+        SELECT
+          EXTRACT(MONTH FROM ${TZ_DATE})::int as m,
+          COALESCE(SUM(total_refund), 0) as total_refund,
+          COALESCE(SUM(profit_loss), 0) as profit_loss
+        FROM customer_returns
+        WHERE ${TZ_DATE} >= ?::date AND ${TZ_DATE} < ?::date
+        GROUP BY 1
+      `).all(startDate, endDate) as any[];
+
+      const mDamages = await db.prepare(`
+        SELECT
+          EXTRACT(MONTH FROM ${TZ_TS})::int as m,
+          COALESCE(SUM(quantity * COALESCE(cost_price, 0)), 0) as loss
+        FROM stock_movements
+        WHERE type = 'out' AND reason LIKE '[DAMAGE]%'
+          AND ${TZ_TS} >= ?::date AND ${TZ_TS} < ?::date
+        GROUP BY 1
+      `).all(startDate, endDate) as any[];
+
+      monthlyBreakdown = [];
+      for (let m = 1; m <= 12; m++) {
+        const sRow = mSales.find((r) => Number(r.m) === m);
+        const pRow = mProfit.find((r) => Number(r.m) === m);
+        const rRow = mReturns.find((r) => Number(r.m) === m);
+        const dRow = mDamages.find((r) => Number(r.m) === m);
+        const gs = Number(sRow?.gross_sales || 0);
+        const ret = Number(rRow?.total_refund || 0);
+        const rev = round2(gs - ret);
+        const prof = round2(Number(pRow?.gross_profit || 0) - Number(sRow?.discount || 0) - Number(rRow?.profit_loss || 0));
+        monthlyBreakdown.push({
+          month: m,
+          revenue: rev,
+          profit: prof,
+          transactions: parseInt(String(sRow?.tx_count || 0), 10),
+          returns: round2(ret),
+          damages: round2(Number(dRow?.loss || 0))
+        });
+      }
     }
 
-    const last7Days = last30Days.slice(-7);
-
-    // Previous 7 days total (for week-over-week comparison)
-    const prev7DaysRow = await db.prepare(`
-      SELECT COALESCE(SUM(total), 0) as total
-      FROM sales
-      WHERE date >= CURRENT_DATE - INTERVAL '13 days'
-        AND date < CURRENT_DATE - INTERVAL '6 days'
-    `).get() as any;
-    const prev7DaysTotal = prev7DaysRow?.total || 0;
-
-    // Previous 30 days total
-    const prev30DaysRow = await db.prepare(`
-      SELECT COALESCE(SUM(total), 0) as total
-      FROM sales
-      WHERE date >= CURRENT_DATE - INTERVAL '59 days'
-        AND date < CURRENT_DATE - INTERVAL '29 days'
-    `).get() as any;
-    const prev30DaysTotal = prev30DaysRow?.total || 0;
-
-    // Top Selling Products (All time, 7 days, 30 days)
-    const topProductsList = await db.prepare(`
-      SELECT p.id, p.name, SUM(si.qty) as qty,
-             COALESCE(SUM(si.qty * si.price), 0) as total_revenue,
-             ROUND(CAST(COALESCE(SUM(si.qty * si.price), 0) / NULLIF(SUM(si.qty), 0) AS numeric), 2) as avg_price,
-             MAX(p.price) as price
-      FROM sale_items si
-      JOIN products p ON si.product_id = p.id
-      GROUP BY p.id, p.name
-      ORDER BY qty DESC
-      LIMIT 5
-    `).all();
-
-    const topProducts7Days = await db.prepare(`
-      SELECT p.id, p.name, SUM(si.qty) as qty,
-             COALESCE(SUM(si.qty * si.price), 0) as total_revenue,
-             ROUND(CAST(COALESCE(SUM(si.qty * si.price), 0) / NULLIF(SUM(si.qty), 0) AS numeric), 2) as avg_price,
-             MAX(p.price) as price
-      FROM sale_items si
-      JOIN sales s ON si.sale_id = s.id
-      JOIN products p ON si.product_id = p.id
-      WHERE s.date >= CURRENT_DATE - INTERVAL '6 days'
-      GROUP BY p.id, p.name
-      ORDER BY qty DESC
-      LIMIT 5
-    `).all();
-
-    const topProducts30Days = await db.prepare(`
-      SELECT p.id, p.name, SUM(si.qty) as qty,
-             COALESCE(SUM(si.qty * si.price), 0) as total_revenue,
-             ROUND(CAST(COALESCE(SUM(si.qty * si.price), 0) / NULLIF(SUM(si.qty), 0) AS numeric), 2) as avg_price,
-             MAX(p.price) as price
-      FROM sale_items si
-      JOIN sales s ON si.sale_id = s.id
-      JOIN products p ON si.product_id = p.id
-      WHERE s.date >= CURRENT_DATE - INTERVAL '29 days'
-      GROUP BY p.id, p.name
-      ORDER BY qty DESC
-      LIMIT 5
-    `).all();
-
-    // Dormant Stock (No sales in last 90 days, highest tied up capital)
-    const dormantStockList = await db.prepare(`
-      SELECT p.id, p.name, p.qty, p.cost_price, (p.qty * p.cost_price) as total_value
-      FROM products p
-      LEFT JOIN sale_items si ON p.id = si.product_id 
-      LEFT JOIN sales s ON si.sale_id = s.id AND s.date >= CURRENT_DATE - INTERVAL '90 days'
-      WHERE p.qty > 0
-      GROUP BY p.id, p.name, p.qty, p.cost_price
-      HAVING COALESCE(SUM(si.qty), 0) = 0
-      ORDER BY total_value DESC
-      LIMIT 5
-    `).all();
-
-    // Global Payment Methods Breakdown
-    const paymentMethodsBreakdown = { cash: 0, card: 0, check: 0, debt: 0, total: 0 };
-    const salesOverview = await db.prepare(`SELECT payment_method, SUM(total) as amount, SUM(check_amount) as check_amount FROM sales GROUP BY payment_method`).all() as any[];
-    const paymentsOverview = await db.prepare(`SELECT payment_method, SUM(amount) as amount FROM payments GROUP BY payment_method`).all() as any[];
-
-    salesOverview.forEach((row) => {
-      const m = (row.payment_method || 'cash').toLowerCase();
-      if (m === 'check') {
-        const cAmt = row.check_amount !== null && row.check_amount !== undefined ? row.check_amount : row.amount;
-        paymentMethodsBreakdown.check += cAmt;
-      } else if (m === 'cash') paymentMethodsBreakdown.cash += row.amount;
-      else if (m === 'card') paymentMethodsBreakdown.card += row.amount;
-      else if (m !== 'debt') paymentMethodsBreakdown.check += row.amount; 
-    });
-
-    paymentsOverview.forEach((row) => {
-      const m = (row.payment_method || 'cash').toLowerCase();
-      const amt = row.amount || 0;
-      if (m === 'check') paymentMethodsBreakdown.check += amt;
-      else if (m === 'card') paymentMethodsBreakdown.card += amt;
-      else if (m === 'cash') paymentMethodsBreakdown.cash += amt;
-      else paymentMethodsBreakdown.check += amt;
-    });
-
-    paymentMethodsBreakdown.debt = outstandingDebt;
-    paymentMethodsBreakdown.total = paymentMethodsBreakdown.cash + paymentMethodsBreakdown.card + paymentMethodsBreakdown.check + paymentMethodsBreakdown.debt;
-
-    res.json(toCamel({
-      totalSales,
-      transactions,
-      totalStock,
-      inventoryValue,
-      expectedProfit,
-      activeSuppliers,
-      outstandingDebt,
-      supplierDebt,
-      dailyProfit,
-      weeklyProfit,
-      monthlyProfit,
-      yearlyProfit,
-      totalRealizedProfit,
-      dailyCashFlow,
-      dailyProfitBreakdown,
-      weeklyProfitBreakdown,
-      monthlyProfitBreakdown,
-      yearlyProfitBreakdown,
-      paymentMethodsBreakdown,
-      last7Days: last7Days,
-      last30Days: last30Days,
-      topProductsList,
-      topProducts7Days,
-      topProducts30Days,
-      dormantStockList,
-      prev7DaysTotal,
-      prev30DaysTotal,
-      totalDamagesLoss,
+    return {
+      id,
+      periodType,
+      year,
+      month: periodType === 'monthly' ? Number(month) : null,
+      periodKey,
+      status,
+      totalRevenue,
+      grossSales,
+      totalReturns,
+      totalDiscount,
+      netProfit,
+      profitMargin,
+      transactionsCount,
+      returnsCount,
+      avgBasket,
+      cashSales: round2(cashSales),
+      cardSales: round2(cardSales),
+      checkSales: round2(checkSales),
+      debtSales: round2(debtSales),
+      customerPayments,
+      supplierPayments,
+      damagesLoss,
       damagesCount,
-      damagesTotalQty
-    }));
+      netCashFlow,
+      profitBreakdown,
+      topProducts,
+      topCustomers,
+      monthlyBreakdown,
+      notes: '',
+      generatedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+  };
+
+  const saveArchivedReport = async (report: any) => {
+    await db.prepare(`
+      INSERT INTO financial_reports_archive (
+        id, period_type, year, month, period_key, status,
+        total_revenue, gross_sales, total_returns, total_discount, net_profit, profit_margin,
+        transactions_count, returns_count, avg_basket,
+        cash_sales, card_sales, check_sales, debt_sales,
+        customer_payments, supplier_payments, damages_loss, damages_count, net_cash_flow,
+        profit_breakdown, top_products, top_customers, monthly_breakdown,
+        generated_at, updated_at
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+      )
+      ON CONFLICT (period_key) DO UPDATE SET
+        status = EXCLUDED.status,
+        total_revenue = EXCLUDED.total_revenue,
+        gross_sales = EXCLUDED.gross_sales,
+        total_returns = EXCLUDED.total_returns,
+        total_discount = EXCLUDED.total_discount,
+        net_profit = EXCLUDED.net_profit,
+        profit_margin = EXCLUDED.profit_margin,
+        transactions_count = EXCLUDED.transactions_count,
+        returns_count = EXCLUDED.returns_count,
+        avg_basket = EXCLUDED.avg_basket,
+        cash_sales = EXCLUDED.cash_sales,
+        card_sales = EXCLUDED.card_sales,
+        check_sales = EXCLUDED.check_sales,
+        debt_sales = EXCLUDED.debt_sales,
+        customer_payments = EXCLUDED.customer_payments,
+        supplier_payments = EXCLUDED.supplier_payments,
+        damages_loss = EXCLUDED.damages_loss,
+        damages_count = EXCLUDED.damages_count,
+        net_cash_flow = EXCLUDED.net_cash_flow,
+        profit_breakdown = EXCLUDED.profit_breakdown,
+        top_products = EXCLUDED.top_products,
+        top_customers = EXCLUDED.top_customers,
+        monthly_breakdown = EXCLUDED.monthly_breakdown,
+        updated_at = CURRENT_TIMESTAMP
+    `).run(
+      report.id, report.periodType, report.year, report.month, report.periodKey, report.status,
+      report.totalRevenue, report.grossSales, report.totalReturns, report.totalDiscount, report.netProfit, report.profitMargin,
+      report.transactionsCount, report.returnsCount, report.avgBasket,
+      report.cashSales, report.cardSales, report.checkSales, report.debtSales,
+      report.customerPayments, report.supplierPayments, report.damagesLoss, report.damagesCount, report.netCashFlow,
+      JSON.stringify(report.profitBreakdown || {}),
+      JSON.stringify(report.topProducts || []),
+      JSON.stringify(report.topCustomers || []),
+      report.monthlyBreakdown ? JSON.stringify(report.monthlyBreakdown) : null
+    );
+  };
+
+  const syncMissingArchivedReports = async () => {
+    const now = getCasablancaNow();
+    const earliestRow = await db.prepare(`
+      SELECT MIN(first_date) as min_date FROM (
+        SELECT MIN((date AT TIME ZONE 'Africa/Casablanca')::date) as first_date FROM sales
+        UNION ALL
+        SELECT MIN((date AT TIME ZONE 'Africa/Casablanca')::date) as first_date FROM customer_returns
+        UNION ALL
+        SELECT MIN((date AT TIME ZONE 'Africa/Casablanca')::date) as first_date FROM payments
+      ) t WHERE first_date IS NOT NULL
+    `).get() as any;
+
+    if (!earliestRow?.min_date) return;
+
+    const minDateStr = earliestRow.min_date instanceof Date
+      ? earliestRow.min_date.toISOString().slice(0, 10)
+      : String(earliestRow.min_date).slice(0, 10);
+    const [minYStr, minMStr] = minDateStr.split('-');
+    const minYear = parseInt(minYStr, 10);
+    const minMonth = parseInt(minMStr, 10);
+    if (isNaN(minYear) || isNaN(minMonth)) return;
+
+    const existingRows = await db.prepare(`SELECT period_key FROM financial_reports_archive WHERE status = 'final'`).all() as any[];
+    const existingKeys = new Set(existingRows.map((r) => r.period_key));
+
+    // Archive all completed months strictly before current month
+    let y = minYear;
+    let m = minMonth;
+    while (y < now.year || (y === now.year && m < now.month)) {
+      const key = `${y}-${String(m).padStart(2, '0')}`;
+      if (!existingKeys.has(key)) {
+        const rep = await computePeriodReport('monthly', y, m, 'final');
+        await saveArchivedReport(rep);
+        existingKeys.add(key);
+      }
+      m++;
+      if (m > 12) {
+        m = 1;
+        y++;
+      }
+    }
+
+    // Archive all completed years strictly before current year
+    for (let yr = minYear; yr < now.year; yr++) {
+      const key = `${yr}`;
+      if (!existingKeys.has(key)) {
+        const rep = await computePeriodReport('yearly', yr, null, 'final');
+        await saveArchivedReport(rep);
+        existingKeys.add(key);
+      }
+    }
+  };
+
+  const formatArchiveRow = (row: any, canSeeProfits: boolean) => {
+    const parseJson = (val: any, fallback: any) => {
+      if (val === null || val === undefined) return fallback;
+      if (typeof val !== 'string') return val;
+      try { return JSON.parse(val); } catch { return fallback; }
+    };
+    const emptyPB = { cash: 0, debt: 0, check: 0, card: 0, remise: 0, total: 0 };
+    const pb = parseJson(row.profit_breakdown ?? row.profitBreakdown, emptyPB);
+    const topProducts = parseJson(row.top_products ?? row.topProducts, []);
+    const topCustomers = parseJson(row.top_customers ?? row.topCustomers, []);
+    const monthlyBreakdown = parseJson(row.monthly_breakdown ?? row.monthlyBreakdown, null);
+
+    return {
+      id: row.id,
+      periodType: row.period_type ?? row.periodType,
+      year: Number(row.year),
+      month: row.month !== null && row.month !== undefined ? Number(row.month) : null,
+      periodKey: row.period_key ?? row.periodKey,
+      status: row.status || 'final',
+      totalRevenue: round2(Number(row.total_revenue ?? row.totalRevenue ?? 0)),
+      grossSales: round2(Number(row.gross_sales ?? row.grossSales ?? 0)),
+      totalReturns: round2(Number(row.total_returns ?? row.totalReturns ?? 0)),
+      totalDiscount: round2(Number(row.total_discount ?? row.totalDiscount ?? 0)),
+      netProfit: canSeeProfits ? round2(Number(row.net_profit ?? row.netProfit ?? 0)) : 0,
+      profitMargin: canSeeProfits ? round2(Number(row.profit_margin ?? row.profitMargin ?? 0)) : 0,
+      transactionsCount: parseInt(String(row.transactions_count ?? row.transactionsCount ?? 0), 10),
+      returnsCount: parseInt(String(row.returns_count ?? row.returnsCount ?? 0), 10),
+      avgBasket: round2(Number(row.avg_basket ?? row.avgBasket ?? 0)),
+      cashSales: round2(Number(row.cash_sales ?? row.cashSales ?? 0)),
+      cardSales: round2(Number(row.card_sales ?? row.cardSales ?? 0)),
+      checkSales: round2(Number(row.check_sales ?? row.checkSales ?? 0)),
+      debtSales: round2(Number(row.debt_sales ?? row.debtSales ?? 0)),
+      customerPayments: round2(Number(row.customer_payments ?? row.customerPayments ?? 0)),
+      supplierPayments: round2(Number(row.supplier_payments ?? row.supplierPayments ?? 0)),
+      damagesLoss: round2(Number(row.damages_loss ?? row.damagesLoss ?? 0)),
+      damagesCount: parseInt(String(row.damages_count ?? row.damagesCount ?? 0), 10),
+      netCashFlow: round2(Number(row.net_cash_flow ?? row.netCashFlow ?? 0)),
+      profitBreakdown: canSeeProfits ? pb : emptyPB,
+      topProducts: Array.isArray(topProducts)
+        ? topProducts.map((p: any) => ({ ...p, profit: canSeeProfits ? p.profit : 0 }))
+        : [],
+      topCustomers: Array.isArray(topCustomers) ? topCustomers : [],
+      monthlyBreakdown: Array.isArray(monthlyBreakdown)
+        ? monthlyBreakdown.map((m: any) => ({ ...m, profit: canSeeProfits ? m.profit : 0 }))
+        : null,
+      notes: row.notes || '',
+      generatedAt: row.generated_at ?? row.generatedAt,
+      updatedAt: row.updated_at ?? row.updatedAt
+    };
+  };
+
+  app.get("/api/reports/archive", authMiddleware, requirePermission('financials', 'financialsSales', 'financialsProfits'), async (req, res) => {
+    try {
+      const canSeeProfits = hasPermission(req, 'profits') || hasPermission(req, 'financialsProfits');
+      await syncMissingArchivedReports();
+
+      const now = getCasablancaNow();
+      const rows = await db.prepare(`
+        SELECT * FROM financial_reports_archive
+        ORDER BY year DESC, COALESCE(month, 0) DESC
+      `).all() as any[];
+
+      const archivedMonthly = rows
+        .filter((r) => r.period_type === 'monthly' && r.status === 'final')
+        .map((r) => formatArchiveRow(r, canSeeProfits));
+
+      const archivedYearly = rows
+        .filter((r) => r.period_type === 'yearly' && r.status === 'final')
+        .map((r) => formatArchiveRow(r, canSeeProfits));
+
+      // Compute live previews for current in-progress month and year (preserving any saved notes)
+      const rawCurrentMonth = await computePeriodReport('monthly', now.year, now.month, 'live');
+      const rawCurrentYear = await computePeriodReport('yearly', now.year, null, 'live');
+      const liveMonthRow = rows.find((r) => r.period_key === rawCurrentMonth.periodKey);
+      const liveYearRow = rows.find((r) => r.period_key === rawCurrentYear.periodKey);
+      if (liveMonthRow?.notes) rawCurrentMonth.notes = liveMonthRow.notes;
+      if (liveYearRow?.notes) rawCurrentYear.notes = liveYearRow.notes;
+
+      const currentMonth = formatArchiveRow(rawCurrentMonth, canSeeProfits);
+      const currentYear = formatArchiveRow(rawCurrentYear, canSeeProfits);
+
+      const yearSet = new Set<number>([now.year]);
+      archivedMonthly.forEach((r) => yearSet.add(r.year));
+      archivedYearly.forEach((r) => yearSet.add(r.year));
+      const availableYears = Array.from(yearSet).sort((a, b) => b - a);
+
+      res.json({
+        now,
+        availableYears,
+        currentMonth,
+        currentYear,
+        archivedMonthly,
+        archivedYearly
+      });
     } catch (err: any) {
-      console.error("Stats API error:", err);
-      res.status(500).json({ status: "error", message: err.message });
+      console.error("Archive Reports API error:", err);
+      res.status(500).json({ status: "error", message: safeErrorMessage(err) });
+    }
+  });
+
+  app.post("/api/reports/archive/generate", authMiddleware, requirePermission('financials', 'financialsSales', 'financialsProfits'), async (req, res) => {
+    try {
+      const canSeeProfits = hasPermission(req, 'profits') || hasPermission(req, 'financialsProfits');
+      const { periodType, year, month } = req.body || {};
+
+      if (periodType !== 'monthly' && periodType !== 'yearly') {
+        return res.status(400).json({ status: "error", message: "periodType doit être 'monthly' ou 'yearly'" });
+      }
+      const yr = parseInt(String(year), 10);
+      if (isNaN(yr) || yr < 2000 || yr > 2100) {
+        return res.status(400).json({ status: "error", message: "Année invalide" });
+      }
+      let mo: number | null = null;
+      if (periodType === 'monthly') {
+        mo = parseInt(String(month), 10);
+        if (isNaN(mo) || mo < 1 || mo > 12) {
+          return res.status(400).json({ status: "error", message: "Mois invalide (1-12)" });
+        }
+      }
+
+      const now = getCasablancaNow();
+      const isCompleted = periodType === 'yearly'
+        ? yr < now.year
+        : (yr < now.year || (yr === now.year && (mo as number) < now.month));
+
+      const report = await computePeriodReport(periodType, yr, mo, isCompleted ? 'final' : 'live');
+      await saveArchivedReport(report);
+
+      const saved = await db.prepare('SELECT * FROM financial_reports_archive WHERE period_key = ?').get(report.periodKey);
+      logActivity(req, 'SYSTEM', 'archive_report', `Rapport ${periodType === 'yearly' ? 'annuel' : 'mensuel'} archivé/actualisé : ${report.periodKey}`);
+
+      res.json({ status: "success", report: formatArchiveRow(saved || report, canSeeProfits) });
+    } catch (err: any) {
+      console.error("Generate Archive Report API error:", err);
+      res.status(500).json({ status: "error", message: safeErrorMessage(err) });
+    }
+  });
+
+  app.put("/api/reports/archive/:id/notes", authMiddleware, requirePermission('financials', 'financialsSales', 'financialsProfits'), async (req, res) => {
+    try {
+      const { id } = req.params;
+      const notes = typeof req.body?.notes === 'string' ? req.body.notes.slice(0, 2000) : '';
+      let existing = await db.prepare('SELECT id FROM financial_reports_archive WHERE id = ?').get(id);
+      if (!existing) {
+        const mMatch = /^monthly-(\d{4})-(\d{2})$/.exec(id);
+        const yMatch = /^yearly-(\d{4})$/.exec(id);
+        if (mMatch) {
+          const rep = await computePeriodReport('monthly', parseInt(mMatch[1], 10), parseInt(mMatch[2], 10), 'live');
+          await saveArchivedReport(rep);
+          existing = { id };
+        } else if (yMatch) {
+          const rep = await computePeriodReport('yearly', parseInt(yMatch[1], 10), null, 'live');
+          await saveArchivedReport(rep);
+          existing = { id };
+        }
+      }
+      if (!existing) {
+        return res.status(404).json({ status: "error", message: "Rapport archivé introuvable" });
+      }
+      await db.prepare('UPDATE financial_reports_archive SET notes = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(notes, id);
+      res.json({ status: "success", id, notes });
+    } catch (err: any) {
+      console.error("Update Archive Notes error:", err);
+      res.status(500).json({ status: "error", message: safeErrorMessage(err) });
+    }
+  });
+
+  // --- Server-Side AI Sales Prediction API (keeps GEMINI_API_KEY strictly on server) ---
+  app.post("/api/ai/predict", authMiddleware, requirePermission('financials'), async (req, res) => {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      return res.status(503).json({ status: "error", message: "GEMINI_API_KEY is not configured on the server." });
+    }
+    try {
+      const currency = String(req.body?.currency || 'DH').slice(0, 20);
+      const settingsRow = await db.prepare('SELECT shop_name FROM settings WHERE id = ?').get('main') as any;
+      const storeName = String(settingsRow?.shop_name || 'AGRI BOUTABSSIL').slice(0, 120);
+
+      const products = await db.prepare('SELECT name, qty, price, cost_price FROM products WHERE COALESCE(is_archived, FALSE) = FALSE LIMIT 200').all() as any[];
+      const recentSales = await db.prepare('SELECT total, date FROM sales ORDER BY date DESC LIMIT 100').all() as any[];
+
+      const ai = new GoogleGenAI({ apiKey });
+      const prompt = [
+        `You are an expert sales analyst for the store.`,
+        `Store metadata (JSON): ${JSON.stringify({ storeName, currency })}`,
+        `Inventory summary (JSON): ${JSON.stringify(products.map(p => ({ name: p.name, stock: p.qty, price: p.price, cost: p.cost_price })))}`,
+        `Recent sales (JSON): ${JSON.stringify(recentSales)}`,
+        `Predict next month's total sales value, a confidence score (0-1), and 3 concise actionable business recommendations.`
+      ].join('\n');
+
+      const response = await ai.models.generateContent({
+        model: "gemini-2.5-flash",
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        config: {
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              nextMonthTotal: { type: Type.NUMBER },
+              confidence: { type: Type.NUMBER },
+              recommendations: { type: Type.ARRAY, items: { type: Type.STRING } }
+            },
+            required: ["nextMonthTotal", "confidence", "recommendations"]
+          }
+        }
+      });
+
+      if (!response.text) {
+        return res.status(502).json({ status: "error", message: "Empty AI response" });
+      }
+      res.json(JSON.parse(response.text));
+    } catch (error: any) {
+      console.error("AI Prediction error:", error);
+      res.status(500).json({ status: "error", message: safeErrorMessage(error, "Erreur lors de la prédiction IA") });
     }
   });
 
@@ -2929,27 +4440,40 @@ async function startServer() {
     message: { status: "error", message: "Too many communication requests, please try again later." }
   });
 
-  app.post("/api/send-email", authMiddleware, commLimiter, async (req, res) => {
-    const { to, subject, body, filename, fileBase64 } = req.body;
+  app.post("/api/send-email", authMiddleware, commLimiter, requirePermission('customers', 'supplierDebt', 'financials'), async (req, res) => {
+    const { to, subject, body, filename, fileBase64 } = req.body || {};
+    if (!to || typeof to !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to.trim())) {
+      return res.status(400).json({ status: "error", message: "Adresse email destinataire invalide." });
+    }
     const user = process.env.SMTP_USER;
     const pass = process.env.SMTP_PASS;
     if (!user || !pass) return res.status(500).json({ status: "error", message: "SMTP credentials not configured." });
 
     try {
       const transporter = nodemailer.createTransport({ service: 'gmail', auth: { user, pass } });
+      const safeFilename = typeof filename === 'string' ? path.basename(filename).slice(0, 120) : undefined;
       const mailOptions = {
-        from: user, to, subject, text: body,
-        attachments: filename && fileBase64 ? [{ filename, content: fileBase64, encoding: 'base64' }] : []
+        from: user,
+        to: to.trim(),
+        subject: String(subject || '').slice(0, 200),
+        text: String(body || '').slice(0, 20000),
+        attachments: safeFilename && typeof fileBase64 === 'string' ? [{ filename: safeFilename, content: fileBase64, encoding: 'base64' }] : []
       };
       await transporter.sendMail(mailOptions);
       res.json({ status: "success" });
-    } catch (error) {
-      res.status(500).json({ status: "error", message: error.message });
+    } catch (error: any) {
+      res.status(500).json({ status: "error", message: safeErrorMessage(error) });
     }
   });
 
-  app.post("/api/send-whatsapp", authMiddleware, commLimiter, async (req, res) => {
-    const { to, body, mediaUrl } = req.body;
+  app.post("/api/send-whatsapp", authMiddleware, commLimiter, requirePermission('customers', 'supplierDebt', 'financials'), async (req, res) => {
+    const { to, body, mediaUrl } = req.body || {};
+    if (!to || typeof to !== 'string' || !/^\+?[0-9]{8,16}$/.test(to.trim())) {
+      return res.status(400).json({ status: "error", message: "Numéro WhatsApp invalide." });
+    }
+    if (mediaUrl && (typeof mediaUrl !== 'string' || !mediaUrl.startsWith('https://'))) {
+      return res.status(400).json({ status: "error", message: "mediaUrl doit utiliser HTTPS." });
+    }
     const sid = process.env.TWILIO_ACCOUNT_SID;
     const token = process.env.TWILIO_AUTH_TOKEN;
     const from = process.env.TWILIO_WHATSAPP_NUMBER;
@@ -2957,10 +4481,10 @@ async function startServer() {
 
     try {
       const client = twilio(sid, token);
-      await client.messages.create({ from, to: `whatsapp:${to}`, body, mediaUrl: mediaUrl ? [mediaUrl] : undefined });
+      await client.messages.create({ from, to: `whatsapp:${to.trim()}`, body: String(body || '').slice(0, 4000), mediaUrl: mediaUrl ? [mediaUrl] : undefined });
       res.json({ status: "success" });
     } catch (error: any) {
-      res.status(500).json({ status: "error", message: error.message });
+      res.status(500).json({ status: "error", message: safeErrorMessage(error) });
     }
   });
 
@@ -2992,24 +4516,24 @@ async function startServer() {
     const whereClause = conditions.length > 0 ? " WHERE " + conditions.join(" AND ") : "";
     
     if (!req.query.page) {
-      let query = `SELECT * FROM activity_log ${whereClause} ORDER BY timestamp DESC LIMIT 100`;
+      const query = `SELECT * FROM activity_log ${whereClause} ORDER BY timestamp DESC LIMIT 100`;
       const logs = await db.prepare(query).all(...params);
       return res.json(toCamel(logs));
     }
     
-    const page = parseInt(req.query.page as string) || 1;
-    const limit = parseInt(req.query.limit as string) || 50;
+    const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
+    const limit = Math.min(200, Math.max(1, parseInt(req.query.limit as string, 10) || 50));
     
     try {
-      let countQuery = `SELECT COUNT(*) as count FROM activity_log ${whereClause}`;
-      let dataQuery = `SELECT * FROM activity_log ${whereClause} ORDER BY timestamp DESC LIMIT ? OFFSET ?`;
+      const countQuery = `SELECT COUNT(*) as count FROM activity_log ${whereClause}`;
+      const dataQuery = `SELECT * FROM activity_log ${whereClause} ORDER BY timestamp DESC LIMIT ? OFFSET ?`;
       const dataParams = [...params, limit, (page - 1) * limit];
  
-      const total = (await db.prepare(countQuery).get(...params) as any).count;
+      const total = parseInt(String(((await db.prepare(countQuery).get(...params)) as any)?.count || 0), 10);
       const logs = await db.prepare(dataQuery).all(...dataParams);
       res.json({ data: toCamel(logs), total, page, limit });
     } catch (e: any) {
-      res.status(500).json({ status: "error", message: e.message });
+      res.status(500).json({ status: "error", message: safeErrorMessage(e) });
     }
   });
 
@@ -3019,27 +4543,33 @@ async function startServer() {
       const settings = await db.prepare('SELECT * FROM settings WHERE id = ?').get('main');
       res.json(toCamel(settings || {}));
     } catch (error: any) {
-      res.status(500).json({ status: "error", message: error.message });
+      res.status(500).json({ status: "error", message: safeErrorMessage(error) });
     }
   });
 
-  app.post("/api/settings", authMiddleware, requireAdmin, async (req, res) => {
-    const { shopName, shopAddress, shopPhone } = req.body;
+  app.post("/api/settings", authMiddleware, requireAdmin, validate(schemas.settingsSchema), async (req, res) => {
+    const { shopName, shopAddress, shopPhone, autoBackup } = req.body;
     try {
+      const existing = await db.prepare('SELECT * FROM settings WHERE id = ?').get('main') as any;
+      const nextShopName = shopName !== undefined ? shopName : (existing?.shop_name || 'Mon Magasin');
+      const nextShopAddress = shopAddress !== undefined ? shopAddress : (existing?.shop_address || '');
+      const nextShopPhone = shopPhone !== undefined ? shopPhone : (existing?.shop_phone || '');
+      const nextAutoBackup = autoBackup !== undefined ? Boolean(autoBackup) : (existing?.auto_backup !== false);
+
       await db.prepare(`
         UPDATE settings 
-        SET shop_name = ?, shop_address = ?, shop_phone = ?, updated_at = CURRENT_TIMESTAMP
+        SET shop_name = ?, shop_address = ?, shop_phone = ?, auto_backup = ?, updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
-      `).run(shopName, shopAddress, shopPhone, 'main');
+      `).run(nextShopName, nextShopAddress, nextShopPhone, nextAutoBackup, 'main');
       
-      logActivity(req, 'SETTINGS', 'update', `Paramètres de la boutique mis à jour : ${shopName}`, 'admin', 'Admin');
+      logActivity(req, 'SETTINGS', 'update', `Paramètres de la boutique mis à jour : ${nextShopName} (Auto-backup: ${nextAutoBackup ? 'ON' : 'OFF'})`);
       res.json({ status: "success" });
     } catch (error: any) {
-      res.status(500).json({ status: "error", message: error.message });
+      res.status(500).json({ status: "error", message: safeErrorMessage(error) });
     }
   });
 
-  // --- Backup & Recovery API ---
+  // --- Backup & Recovery API (with OAuth CSRF state protection) ---
   app.get("/api/auth/google/url", authMiddleware, requireAdmin, async (req, res) => {
     try {
       const oauth2Client = new google.auth.OAuth2(
@@ -3048,6 +4578,17 @@ async function startServer() {
         `${process.env.APP_URL}/api/auth/google/callback`
       );
 
+      // Generate single-use cryptographic state token bound to this admin (10 min TTL)
+      const now = Date.now();
+      for (const [k, v] of pendingOAuthStates.entries()) {
+        if (v.expiresAt < now) pendingOAuthStates.delete(k);
+      }
+      const stateToken = crypto.randomBytes(32).toString('hex');
+      pendingOAuthStates.set(stateToken, {
+        userId: (req as any).user?.userId || 'admin',
+        expiresAt: now + 10 * 60 * 1000
+      });
+
       const url = oauth2Client.generateAuthUrl({
         access_type: 'offline',
         scope: [
@@ -3055,17 +4596,28 @@ async function startServer() {
           'profile',
           'email'
         ],
-        prompt: 'consent'
+        prompt: 'consent',
+        state: stateToken
       });
       res.json({ url });
     } catch (e: any) {
-      res.status(500).json({ status: "error", message: e.message });
+      res.status(500).json({ status: "error", message: safeErrorMessage(e) });
     }
   });
 
   app.get("/api/auth/google/callback", async (req, res) => {
-    const { code } = req.query;
-    if (!code) return res.status(400).send("No code provided");
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
+
+    if (!code || !state) {
+      return res.status(400).type('text/plain').send("Invalid OAuth callback parameters.");
+    }
+
+    const stateEntry = pendingOAuthStates.get(state);
+    pendingOAuthStates.delete(state); // Single-use consumption
+    if (!stateEntry || stateEntry.expiresAt < Date.now()) {
+      return res.status(403).type('text/plain').send("Invalid or expired OAuth state token. Please restart Google Drive linking from Settings.");
+    }
 
     try {
       const oauth2Client = new google.auth.OAuth2(
@@ -3074,18 +4626,20 @@ async function startServer() {
         `${process.env.APP_URL}/api/auth/google/callback`
       );
 
-      const { tokens } = await oauth2Client.getToken(code as string);
+      const { tokens } = await oauth2Client.getToken(code);
       
-      // Store tokens in DB
-      await db.prepare('DELETE FROM google_auth WHERE id = ?').run('main');
-      await db.prepare('INSERT INTO google_auth (id, tokens) VALUES (?, ?)').run('main', encryptToken(JSON.stringify(tokens)));
+      // Store encrypted tokens in DB inside a transaction
+      await db.transaction(async () => {
+        await db.prepare('DELETE FROM google_auth WHERE id = ?').run('main');
+        await db.prepare('INSERT INTO google_auth (id, tokens) VALUES (?, ?)').run('main', encryptToken(JSON.stringify(tokens)));
+      });
 
       const targetOrigin = process.env.APP_URL ? JSON.stringify(process.env.APP_URL) : 'window.location.origin';
       res.send(`
         <html>
           <body style="font-family: sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; background: #f0f4f8;">
-            <div style="background: white; padding: 2rem; border-radius: 1rem; shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1);">
-              <h2 style="color: #10b981;">Connetion Réussie !</h2>
+            <div style="background: white; padding: 2rem; border-radius: 1rem; box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1);">
+              <h2 style="color: #10b981;">Connexion Réussie !</h2>
               <p>Votre compte Google Drive est maintenant lié. Vous pouvez fermer cette fenêtre.</p>
               <script>
                 if (window.opener) {
@@ -3098,11 +4652,12 @@ async function startServer() {
         </html>
       `);
     } catch (e: any) {
-      res.status(500).send("Auth failed: " + e.message);
+      console.error("Google OAuth callback error:", e);
+      res.status(500).type('text/plain').send("Google authentication failed. Please try again.");
     }
   });
 
-  app.get("/api/backup/drive/status", authMiddleware, async (req, res) => {
+  app.get("/api/backup/drive/status", authMiddleware, requireAdmin, async (req, res) => {
     try {
       const auth = (await db.prepare('SELECT tokens FROM google_auth WHERE id = ?').get('main')) as any;
       res.json({ connected: !!auth });
@@ -3124,7 +4679,6 @@ async function startServer() {
       );
       oauth2Client.setCredentials(tokens);
 
-      // Refresh token if needed
       oauth2Client.on('tokens', async (newTokens) => {
         const auth = (await db.prepare('SELECT tokens FROM google_auth WHERE id = ?').get('main')) as any;
         if (auth) {
@@ -3136,24 +4690,21 @@ async function startServer() {
 
       const drive = google.drive({ version: 'v3', auth: oauth2Client });
 
-      // Gather data (similar to export backup)
-      const tables = [
-        'users', 'categories', 'products', 'customers', 
-        'sales', 'sale_items', 'payments', 'stock_movements', 
-        'customer_history', 'activity_log', 'suppliers', 'supplier_history',
-        'settings'
-      ];
       const data: any = {};
-      for (const table of tables) {
-        data[table] = await db.prepare(`SELECT * FROM ${table}`).all();
+      for (const table of FULL_BACKUP_TABLES) {
+        if (table === 'users') {
+          data[table] = await db.prepare(`SELECT id, username, role, email, permissions, session_version, updated_at, created_at FROM users`).all();
+        } else {
+          data[table] = await db.prepare(`SELECT * FROM ${table}`).all();
+        }
       }
-      const backupContent = JSON.stringify({ data, timestamp: new Date().toISOString() }, null, 2);
+      const backupContent = JSON.stringify({ data, version: "2.0", timestamp: new Date().toISOString() }, null, 2);
 
       const fileName = `POS_Backup_${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
 
       const fileMetadata = {
         name: fileName,
-        parents: [], // Root directory if empty
+        parents: [],
       };
       
       const media = {
@@ -3168,7 +4719,7 @@ async function startServer() {
       });
 
       await db.prepare('INSERT INTO backup_history (id, filename, created_at) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT (id) DO UPDATE SET filename = EXCLUDED.filename, created_at = CURRENT_TIMESTAMP').run('latest', fileName);
-      logActivity(req, 'SYSTEM', 'backup', `Base de données sauvegardée sur Google Drive : ${fileName}`, 'system', 'System');
+      logActivity(req, 'SYSTEM', 'backup', `Base de données sauvegardée sur Google Drive : ${fileName}`);
       res.json({ status: "success", fileId: response.data.id });
     } catch (e: any) {
       console.error("Drive upload failed:", e);
@@ -3176,83 +4727,104 @@ async function startServer() {
         await db.prepare('DELETE FROM google_auth WHERE id = ?').run('main');
         return res.status(401).json({ status: "error", message: "invalid_grant: Session expired. Please reconnect to Google Drive." });
       }
-      res.status(500).json({ status: "error", message: e.message });
+      res.status(500).json({ status: "error", message: safeErrorMessage(e) });
     }
   });
 
   app.get("/api/backup/export", authMiddleware, requireAdmin, async (req, res) => {
     try {
-      const tables = [
-        'users', 'categories', 'products', 'customers', 
-        'sales', 'sale_items', 'payments', 'stock_movements', 
-        'customer_history', 'activity_log', 'suppliers', 'supplier_history',
-        'settings'
-      ];
       const data: any = {};
-      for (const table of tables) {
+      for (const table of FULL_BACKUP_TABLES) {
         data[table] = await db.prepare(`SELECT * FROM ${table}`).all();
       }
-      res.json({ status: "success", data, timestamp: new Date().toISOString() });
+      res.json({ status: "success", version: "2.0", data, timestamp: new Date().toISOString() });
     } catch (e: any) {
-      res.status(500).json({ status: "error", message: e.message });
+      res.status(500).json({ status: "error", message: safeErrorMessage(e) });
     }
   });
 
-  app.post("/api/backup/import", authMiddleware, requireAdmin, async (req, res) => {
-    const { data } = req.body;
-    if (!data) return res.status(400).json({ status: "error", message: "No data provided" });
+  // 50MB parser runs ONLY after authMiddleware + requireAdmin (prevents pre-auth OOM DoS!)
+  app.post("/api/backup/import", authMiddleware, requireAdmin, express.json({ limit: '50mb' }), async (req, res) => {
+    const rawBody = req.body;
+    const data = rawBody?.data || rawBody;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return res.status(400).json({ status: "error", message: "Fichier de sauvegarde invalide (aucune donnée)." });
+    }
 
-    const transaction = async () => {
-      // Deleting in order to avoid FK issues
-      const tables = [
-        'sale_items', 
-        'stock_movements', 
-        'customer_history', 
-        'supplier_history', 
-        'payments', 
-        'sales', 
-        'products', 
-        'categories', 
-        'customers', 
-        'suppliers', 
-        'activity_log', 
-        'users',
-        'settings'
-      ];
-      
-      // Clean up existing data
-      for (const table of tables) {
-        await db.prepare(`DELETE FROM ${table}`).run();
-      }
+    // Delete order (children first) — includes product_lots, customer_returns, draft_sales
+    const tables = [
+      'sale_items',
+      'product_lots',
+      'customer_returns',
+      'stock_movements',
+      'customer_history',
+      'supplier_history',
+      'payments',
+      'draft_sales',
+      'sales',
+      'products',
+      'categories',
+      'customers',
+      'suppliers',
+      'activity_log',
+      'users',
+      'settings',
+      'financial_reports_archive'
+    ];
 
-      // Re-insert data in reverse order (parents first)
-      const insertOrder = [...tables].reverse();
-      const safeColumnRegex = /^[a-zA-Z0-9_]+$/;
-      for (const table of insertOrder) {
-        const rows = data[table] || [];
-        if (rows.length === 0) continue;
+    // Strict guard: verify the backup actually contains valid table arrays with data before touching the DB!
+    const recognizedTables = tables.filter((t) => Array.isArray(data[t]));
+    const totalRows = recognizedTables.reduce((sum, t) => sum + (data[t]?.length || 0), 0);
+    if (recognizedTables.length === 0 || totalRows === 0) {
+      return res.status(400).json({
+        status: "error",
+        message: "Sauvegarde vide ou format non reconnu. Restauration annulée pour protéger la base de données."
+      });
+    }
 
-        const columns = Object.keys(rows[0]).filter(col => safeColumnRegex.test(col));
-        if (columns.length === 0) continue;
-        const quotedColumns = columns.map(col => `"${col}"`).join(',');
-        const placeholders = columns.map(() => '?').join(',');
-        const stmt = await db.prepare(`INSERT INTO ${table} (${quotedColumns}) VALUES (${placeholders})`);
-        
-        for (const row of rows) {
-          const values = columns.map(col => row[col]);
-          await stmt.run(...values);
-        }
-      }
-    };
+    const safeColumnRegex = /^[a-zA-Z0-9_]+$/;
+    const hasUsersWithPasswords = Array.isArray(data.users) && data.users.length > 0 && Boolean(data.users[0]?.password);
 
     try {
-      await transaction();
-      // Re-initialize DB to ensure defaults exist if they were missing in the backup
+      await db.transaction(async () => {
+        for (const table of tables) {
+          // Preserve existing user accounts & passwords if the imported backup omitted passwords
+          if (table === 'users' && !hasUsersWithPasswords) continue;
+          await db.prepare(`DELETE FROM ${table}`).run();
+        }
+
+        const insertOrder = [...tables].reverse();
+        for (const table of insertOrder) {
+          if (table === 'users' && !hasUsersWithPasswords) continue;
+          const rows = data[table];
+          if (!Array.isArray(rows) || rows.length === 0) continue;
+
+          // Fetch actual table columns from DB as strict allowlist
+          const colInfo = await db.prepare(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ?"
+          ).all(table) as any[];
+          const validCols = new Set(colInfo.map((c: any) => c.column_name));
+
+          const columns = Object.keys(rows[0]).filter((col) => safeColumnRegex.test(col) && validCols.has(col));
+          if (columns.length === 0) continue;
+          const quotedColumns = columns.map((col) => `"${col}"`).join(',');
+          const placeholders = columns.map(() => '?').join(',');
+          const stmt = db.prepare(`INSERT INTO ${table} (${quotedColumns}) VALUES (${placeholders})`);
+
+          for (const row of rows) {
+            const values = columns.map((col) => row[col]);
+            await stmt.run(...values);
+          }
+        }
+      });
+
+      // Re-sync sequences & defaults after successful restore
       await initDb();
-      logActivity(req, 'SYSTEM', 'import', 'Base de données restaurée à partir d\'une sauvegarde', 'system', 'System');
+      logActivity(req, 'SYSTEM', 'import', 'Base de données restaurée à partir d\'une sauvegarde');
       res.json({ status: "success", message: "Backup restored successfully" });
     } catch (e: any) {
-      res.status(500).json({ status: "error", message: e.message });
+      console.error("Backup import failed (rolled back cleanly):", e);
+      res.status(500).json({ status: "error", message: safeErrorMessage(e, "Erreur lors de la restauration (aucune donnée modifiée)") });
     }
   });
 
@@ -3263,7 +4835,7 @@ async function startServer() {
   });
 
   // --- Vite Middleware / Static Serving ---
-  if (process.env.NODE_ENV !== "production") {
+  if (!isProduction) {
     const vite = await createViteServer({ server: { middlewareMode: true }, appType: "spa" });
     app.use(vite.middlewares);
     app.get('*', async (req, res, next) => {
@@ -3299,8 +4871,23 @@ async function startServer() {
   // Global error handler
   app.use((err: any, req: any, res: any, next: any) => {
     console.error("Express Error:", err);
-    res.status(500).json({ status: "error", message: err.message || "Internal Server Error" });
+    res.status(err?.statusCode || 500).json({ status: "error", message: safeErrorMessage(err, "Internal Server Error") });
   });
+
+  // Start listening ONLY after all security middleware and routes are mounted
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`Server listening on port ${PORT}`);
+  });
+
+  try {
+    console.log("Initializing DB...");
+    await initDb();
+    dbReady = true;
+    console.log("PostgreSQL Database initialized.");
+    syncMissingArchivedReports().catch((err) => console.error("Initial archive sync error:", err));
+  } catch (dbError) {
+    console.error("CRITICAL: Database initialization failed:", dbError);
+  }
 }
 
 startServer().catch(err => {

@@ -78,14 +78,17 @@ export default function SettingsManagement({
       const result = await api.exportBackup();
       if (result.status === 'success') {
         const dataStr = JSON.stringify(result.data, null, 2);
-        const dataUri = 'data:application/json;charset=utf-8,'+ encodeURIComponent(dataStr);
-        
+        const blob = new Blob([dataStr], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
         const exportFileDefaultName = `POS_BACKUP_${new Date().toISOString().slice(0, 10)}.json`;
         
         const linkElement = document.createElement('a');
-        linkElement.setAttribute('href', dataUri);
-        linkElement.setAttribute('download', exportFileDefaultName);
+        linkElement.href = url;
+        linkElement.download = exportFileDefaultName;
+        document.body.appendChild(linkElement);
         linkElement.click();
+        document.body.removeChild(linkElement);
+        URL.revokeObjectURL(url);
         
         setMessage({ text: language === 'ar' ? "تم تحميل النسخة الاحتياطية بنجاح." : "Backup downloaded successfully.", type: 'success' });
       }
@@ -96,18 +99,35 @@ export default function SettingsManagement({
   };
 
   const handleImportBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (!window.confirm(language === 'ar' ? "تحذير: سيتم مسح كافة البيانات الحالية وتعويضها بالنسخة الاحتياطية. هل أنت متأكد؟" : "WARNING: This will overwrite all current data. Are you sure?")) {
-      return;
-    }
-
     const file = e.target.files?.[0];
     if (!file) return;
+
+    const confirmText = window.prompt(
+      language === 'ar'
+        ? "تحذير خطير: سيتم تعويض جميع البيانات الحالية بالنسخة الاحتياطية.\nاكتب RESTORE للتأكيد:"
+        : "ATTENTION : Cette action remplacera toutes les données actuelles par la sauvegarde.\nTapez RESTORE pour confirmer :"
+    );
+    if (confirmText?.trim().toUpperCase() !== 'RESTORE') {
+      e.target.value = '';
+      return;
+    }
 
     const reader = new FileReader();
     reader.onload = async (event) => {
       try {
-        const json = JSON.parse(event.target?.result as string);
-        const result = await api.importBackup(json);
+        const raw = JSON.parse(event.target?.result as string);
+        const payload = raw?.data || raw;
+        const expectedKeys = ['products', 'customers', 'sales', 'suppliers', 'categories'];
+        const hasValidTable = payload && typeof payload === 'object' && expectedKeys.some(k => Array.isArray(payload[k]));
+        if (!hasValidTable) {
+          setMessage({
+            text: language === 'ar' ? "ملف النسخة الاحتياطية غير صالح أو فارغ." : "Fichier de sauvegarde invalide ou vide.",
+            type: 'error'
+          });
+          e.target.value = '';
+          return;
+        }
+        const result = await api.importBackup(payload);
         if (result.status === 'success') {
           setMessage({ text: t.backupSuccess, type: 'success' });
           onRefresh();
@@ -117,7 +137,7 @@ export default function SettingsManagement({
         }
       } catch (err: any) {
         console.error(err);
-        setMessage({ text: t.backupError, type: 'error' });
+        setMessage({ text: err?.message || t.backupError, type: 'error' });
       }
     };
     reader.readAsText(file);
@@ -465,12 +485,15 @@ export default function SettingsManagement({
                 <span className="text-xs font-bold text-text-secondary">{autoBackup ? (language === 'ar' ? 'مفعل' : 'ENABLED') : (language === 'ar' ? 'معطل' : 'DISABLED')}</span>
                 <button
                   onClick={async () => {
+                    const prevValue = autoBackup;
                     const newValue = !autoBackup;
                     setAutoBackup(newValue);
                     try {
-                      await api.updateSettings({ ...settings, autoBackup: newValue });
+                      await api.updateSettings({ shopName, shopAddress, shopPhone, autoBackup: newValue });
                       setMessage({ text: language === 'ar' ? "تم تحديث الإعدادات" : "Settings updated", type: 'success' });
+                      onRefresh();
                     } catch (e: any) {
+                      setAutoBackup(prevValue);
                       setMessage({ text: e.message, type: 'error' });
                     }
                   }}

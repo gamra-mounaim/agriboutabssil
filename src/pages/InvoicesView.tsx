@@ -14,11 +14,11 @@ import { api } from '../services/apiService';
 import { motion, AnimatePresence } from 'motion/react';
 
 type DateFilter = 'all' | 'today' | 'week' | 'month';
-type MethodFilter = 'all' | 'cash' | 'debt' | 'check' | 'card';
+type MethodFilter = 'all' | 'cash' | 'debt' | 'check' | 'card' | 'mixte';
 type SortOption = 'date_desc' | 'date_asc' | 'total_desc' | 'total_asc';
 
 export default function InvoicesView({ permissions, currentUserRole }: { permissions: any, currentUserRole?: string }) {
-  const { sales, salesTotal, salesPage, fetchSalesPage, customers, appUsers, settings, products, fetchData } = useStore();
+  const { sales, salesTotal, salesPage, salesSummary, fetchSalesPage, customers, appUsers, settings, products, fetchData } = useStore();
   const { language, user: currentUser } = useAuthStore();
   const t = translations[language] as any;
   const isAr = language === 'ar';
@@ -35,7 +35,7 @@ export default function InvoicesView({ permissions, currentUserRole }: { permiss
   const [newDiscount, setNewDiscount] = useState<number>(0);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Helper to compute / retrieve profit of an invoice
+  // Helper to compute / retrieve profit of an invoice (strictly respects qty === 0 and avoids overwriting history when costPrice exists)
   const getSaleProfit = (sale: Sale) => {
     if (sale.profit !== undefined && sale.profit !== null && !isNaN(Number(sale.profit))) {
       return Number(sale.profit);
@@ -44,14 +44,40 @@ export default function InvoicesView({ permissions, currentUserRole }: { permiss
       const cost = sale.items.reduce((sum, item) => {
         const prod = products?.find(p => p.id === item.productId);
         const cp = item.costPrice !== undefined ? Number(item.costPrice) : (prod?.costPrice !== undefined ? Number(prod.costPrice) : Number(item.price || 0));
-        return sum + (cp * (Number(item.qty) || 1));
+        return sum + (cp * Number(item.qty ?? 0));
       }, 0);
-      const subtotal = Number(sale.subtotal || sale.total || 0);
+      const subtotal = Number(sale.subtotal ?? sale.total ?? 0);
       const discount = Number(sale.discount || 0);
       const netTotal = Number(sale.total ?? (subtotal - discount));
       return netTotal - cost;
     }
     return 0;
+  };
+
+  // Build server-side date/method filter params so KPIs and pagination span ALL matching records (not just 50 rows!)
+  const getServerFilterParams = () => {
+    const now = new Date();
+    const fmt = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    let startDate: string | undefined;
+    let endDate: string | undefined;
+    if (dateFilter === 'today') {
+      startDate = fmt(now);
+      endDate = fmt(now);
+    } else if (dateFilter === 'week') {
+      const d = new Date(now);
+      d.setDate(d.getDate() - 6); // 7 inclusive calendar days (today + 6 prior days)
+      startDate = fmt(d);
+      endDate = fmt(now);
+    } else if (dateFilter === 'month') {
+      startDate = fmt(new Date(now.getFullYear(), now.getMonth(), 1));
+      endDate = fmt(now);
+    }
+    return {
+      startDate,
+      endDate,
+      paymentMethod: methodFilter !== 'all' ? methodFilter : undefined,
+    };
   };
 
   // Refresh handler
@@ -60,28 +86,28 @@ export default function InvoicesView({ permissions, currentUserRole }: { permiss
     try {
       await Promise.all([
         fetchData(),
-        fetchSalesPage(salesPage, searchQuery)
+        fetchSalesPage(salesPage, searchQuery, getServerFilterParams())
       ]);
     } finally {
       setTimeout(() => setIsRefreshing(false), 500);
     }
   };
 
-  // Search debounce
+  // Search & server filter debounce
   useEffect(() => {
     const handler = setTimeout(() => {
-      fetchSalesPage(1, searchQuery);
-    }, 350);
+      fetchSalesPage(1, searchQuery, getServerFilterParams());
+    }, 300);
     return () => clearTimeout(handler);
-  }, [searchQuery, fetchSalesPage]);
+  }, [searchQuery, dateFilter, methodFilter, fetchSalesPage]);
 
-  // Permissions
+  // Permissions (fail-closed for profits!)
   const isGamraAdmin = currentUser?.username?.toLowerCase() === 'gamra' || currentUser?.id === 'admin' || currentUserRole === 'admin' || currentUser?.role === 'admin';
-  const canViewAll = isGamraAdmin || currentUserRole === 'admin' || currentUserRole === 'manager' || permissions?.manageInvoices || permissions?.history;
-  const canEditDiscount = isGamraAdmin || currentUserRole === 'admin' || currentUserRole === 'manager' || permissions?.manageInvoices;
+  const canViewAll = isGamraAdmin || currentUserRole === 'admin' || currentUserRole === 'manager' || Boolean(permissions?.manageInvoices) || Boolean(permissions?.history);
+  const canEditDiscount = isGamraAdmin || currentUserRole === 'admin' || currentUserRole === 'manager' || Boolean(permissions?.manageInvoices);
   const isAdmin = isGamraAdmin || currentUserRole === 'admin' || currentUser?.role === 'admin';
   const canDeleteSale = isGamraAdmin || isAdmin || permissions?.cancelInvoices === true;
-  const canViewProfits = isGamraAdmin || currentUserRole === 'admin' || currentUserRole === 'manager' || currentUser?.role === 'admin' || currentUser?.role === 'manager' || permissions?.profits !== false;
+  const canViewProfits = isGamraAdmin || currentUserRole === 'admin' || currentUserRole === 'manager' || currentUser?.role === 'admin' || currentUser?.role === 'manager' || permissions?.profits === true;
 
   const [isDeletingSale, setIsDeletingSale] = useState(false);
   const [toast, setToast] = useState<{ text: string, type: 'success' | 'error' } | null>(null);
@@ -145,7 +171,7 @@ export default function InvoicesView({ permissions, currentUserRole }: { permiss
           sDate.setHours(0, 0, 0, 0);
           if (sDate.getTime() !== now.getTime()) return false;
         } else if (dateFilter === 'week') {
-          const weekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+          const weekAgo = new Date(now.getTime() - 6 * 24 * 60 * 60 * 1000);
           if (saleDate < weekAgo) return false;
         } else if (dateFilter === 'month') {
           const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
@@ -168,8 +194,28 @@ export default function InvoicesView({ permissions, currentUserRole }: { permiss
     return result;
   }, [sales, canViewAll, currentUser?.id, methodFilter, dateFilter, sortOption]);
 
-  // KPI Calculations based on currently processed sales
+  // KPI Calculations — prefer authoritative server-wide summary when available; accurately separate Cash/Card vs Checks vs Mixte vs Debt!
   const kpis = useMemo(() => {
+    if (canViewAll && salesSummary) {
+      const totalInvoiced = Number(salesSummary.totalRevenue || 0);
+      const cashAndCard = Number(salesSummary.cashCollected || 0);
+      const totalDebt = Number(salesSummary.totalDebt || 0);
+      const totalDiscounts = Number(salesSummary.totalDiscount || 0);
+      const debtCount = Number(salesSummary.debtCount || 0);
+      const cashPct = totalInvoiced > 0 ? Math.round((cashAndCard / totalInvoiced) * 100) : 0;
+      const discountCount = processedSales.filter(s => Number(s.discount || 0) > 0).length;
+      return {
+        totalInvoiced,
+        cashAndCard,
+        totalDebt,
+        totalDiscounts,
+        debtCount,
+        discountCount,
+        cashPct,
+        count: salesTotal || processedSales.length
+      };
+    }
+
     let totalInvoiced = 0;
     let cashAndCard = 0;
     let totalDebt = 0;
@@ -191,6 +237,24 @@ export default function InvoicesView({ permissions, currentUserRole }: { permiss
       if (method === 'debt') {
         totalDebt += tot;
         debtCount += 1;
+      } else if (method === 'mixte') {
+        const cashPart = Number(s.cashAmount || 0);
+        const checkPart = Number(s.checkAmount || 0);
+        const debtPart = s.debtAmount !== undefined && s.debtAmount !== null
+          ? Number(s.debtAmount)
+          : Math.max(0, tot - cashPart - checkPart);
+        cashAndCard += cashPart;
+        if (debtPart > 0.005) {
+          totalDebt += debtPart;
+          debtCount += 1;
+        }
+      } else if (method === 'check') {
+        // Uncashed checks are NOT immediate cash; track any unpaid remainder in totalDebt
+        const checkPart = s.checkAmount !== undefined && s.checkAmount !== null ? Number(s.checkAmount) : tot;
+        if (checkPart < tot - 0.005) {
+          totalDebt += (tot - checkPart);
+          debtCount += 1;
+        }
       } else {
         cashAndCard += tot;
       }
@@ -208,9 +272,9 @@ export default function InvoicesView({ permissions, currentUserRole }: { permiss
       cashPct,
       count: processedSales.length
     };
-  }, [processedSales]);
+  }, [processedSales, canViewAll, salesSummary, salesTotal]);
 
-  // Print Invoice
+  // Print Invoice (forwards cashAmount, checkAmount, debtAmount for accurate MIXTE reprints)
   const printInvoice = (sale: Sale) => {
     const customer = customers.find(c => c.id === sale.customerId);
     const staff = appUsers.find(u => u.id === sale.staffId || u.username === sale.staffId);
@@ -228,6 +292,9 @@ export default function InvoicesView({ permissions, currentUserRole }: { permiss
       clientAddress: customer?.address,
       staffName: (sale as any).staffName || staff?.username || staff?.email?.split('@')[0] || sale.staffId,
       paymentMethod: sale.paymentMethod?.toUpperCase(),
+      cashAmount: sale.cashAmount,
+      checkAmount: sale.checkAmount,
+      debtAmount: sale.debtAmount,
       checkNumber: sale.checkNumber,
       checkOwner: sale.checkOwner
     }, language, settings);
@@ -297,6 +364,11 @@ export default function InvoicesView({ permissions, currentUserRole }: { permiss
         return {
           label: language === 'ar' ? 'بطاقة بنكية' : 'Carte',
           className: 'bg-blue-500/10 text-blue-700 dark:text-blue-400 border border-blue-500/20'
+        };
+      case 'mixte':
+        return {
+          label: language === 'ar' ? 'مختلط (Mixte)' : 'Mixte',
+          className: 'bg-amber-500/10 text-amber-700 dark:text-amber-400 border border-amber-500/20 font-black'
         };
       default:
         return {
@@ -1064,14 +1136,21 @@ export default function InvoicesView({ permissions, currentUserRole }: { permiss
                     <span className="text-text-secondary">{isAr ? 'رقم الفاتورة:' : 'N° Facture:'}</span>
                     <span className="font-mono font-bold text-text-main">#{editingSale.invoiceNumber || editingSale.id.slice(0, 6)}</span>
                   </div>
-                  <div className="flex justify-between text-xs">
-                    <span className="text-text-secondary">{isAr ? 'المجموع الجزئي:' : 'Sous-total:'}</span>
-                    <span className="font-mono font-bold text-text-main">{formatNumber(editingSale.subtotal)} DH</span>
-                  </div>
-                  <div className="flex justify-between text-sm border-t border-border-subtle pt-2 mt-2 font-black">
-                    <span className="text-text-main">{isAr ? 'المجموع الجديد:' : 'Nouveau Total:'}</span>
-                    <span className="font-mono text-accent text-base">{formatNumber(Math.max(0, editingSale.subtotal - newDiscount))} DH</span>
-                  </div>
+                  {(() => {
+                    const baseSubtotal = Number(editingSale.subtotal ?? (Number(editingSale.total || 0) + Number(editingSale.discount || 0)));
+                    return (
+                      <>
+                        <div className="flex justify-between text-xs">
+                          <span className="text-text-secondary">{isAr ? 'المجموع الجزئي:' : 'Sous-total:'}</span>
+                          <span className="font-mono font-bold text-text-main">{formatNumber(baseSubtotal)} DH</span>
+                        </div>
+                        <div className="flex justify-between text-sm border-t border-border-subtle pt-2 mt-2 font-black">
+                          <span className="text-text-main">{isAr ? 'المجموع الجديد:' : 'Nouveau Total:'}</span>
+                          <span className="font-mono text-accent text-base">{formatNumber(Math.max(0, baseSubtotal - newDiscount))} DH</span>
+                        </div>
+                      </>
+                    );
+                  })()}
                 </div>
 
                 {/* Preset quick discount buttons */}
@@ -1080,16 +1159,19 @@ export default function InvoicesView({ permissions, currentUserRole }: { permiss
                     {isAr ? 'اقتراحات سريعة:' : 'Suggestions rapides:'}
                   </span>
                   <div className="grid grid-cols-4 gap-2">
-                    {[20, 50, 100, 200].map(amt => (
-                      <button
-                        key={amt}
-                        type="button"
-                        onClick={() => setNewDiscount(Math.min(editingSale.subtotal, amt))}
-                        className="py-1.5 px-2 bg-bg-base hover:bg-accent/10 hover:text-accent border border-border-subtle rounded-xl text-xs font-mono font-bold transition-all"
-                      >
-                        -{amt} DH
-                      </button>
-                    ))}
+                    {[20, 50, 100, 200].map(amt => {
+                      const baseSubtotal = Number(editingSale.subtotal ?? (Number(editingSale.total || 0) + Number(editingSale.discount || 0)));
+                      return (
+                        <button
+                          key={amt}
+                          type="button"
+                          onClick={() => setNewDiscount(Math.min(baseSubtotal, amt))}
+                          className="py-1.5 px-2 bg-bg-base hover:bg-accent/10 hover:text-accent border border-border-subtle rounded-xl text-xs font-mono font-bold transition-all"
+                        >
+                          -{amt} DH
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 
@@ -1102,7 +1184,7 @@ export default function InvoicesView({ permissions, currentUserRole }: { permiss
                     value={newDiscount === 0 ? '' : newDiscount}
                     onChange={(e) => setNewDiscount(parseFloat(e.target.value) || 0)}
                     min="0"
-                    max={editingSale.subtotal}
+                    max={Number(editingSale.subtotal ?? (Number(editingSale.total || 0) + Number(editingSale.discount || 0)))}
                     step="0.01"
                     className="w-full bg-bg-base border-2 border-border-subtle rounded-2xl px-4 py-3 text-sm focus:border-accent outline-none transition-all text-text-main font-bold font-mono"
                     placeholder="0.00"
@@ -1119,7 +1201,7 @@ export default function InvoicesView({ permissions, currentUserRole }: { permiss
                   </button>
                   <button
                     onClick={handleSaveDiscount}
-                    disabled={isSubmitting || newDiscount < 0 || newDiscount > editingSale.subtotal}
+                    disabled={isSubmitting || newDiscount < 0 || newDiscount > Number(editingSale.subtotal ?? (Number(editingSale.total || 0) + Number(editingSale.discount || 0)))}
                     className="flex-1 bg-accent hover:opacity-90 text-white font-bold py-3.5 rounded-2xl shadow-lg shadow-accent/20 transition-all active:scale-95 disabled:opacity-50 flex items-center justify-center gap-2 text-xs cursor-pointer"
                   >
                     {isSubmitting ? (isAr ? 'جاري الحفظ...' : 'Enregistrement...') : (isAr ? 'حفظ التغييرات' : 'Enregistrer')}
