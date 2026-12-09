@@ -27,6 +27,11 @@ const resolveJwtSecret = (): string => {
   const envSecret = process.env.JWT_SECRET?.trim();
   if (envSecret && envSecret.length >= 16) return envSecret;
   if (isProduction) {
+    const dbUrl = process.env.DATABASE_URL?.trim();
+    if (dbUrl) {
+      console.warn("WARNING: JWT_SECRET not set in production. Deriving stable secret from DATABASE_URL — please set JWT_SECRET in Render Environment.");
+      return crypto.createHmac('sha256', dbUrl).update('agri-boutabssil-jwt-secret-v1').digest('hex');
+    }
     throw new Error("FATAL: JWT_SECRET environment variable must be set (min 16 chars) in production.");
   }
   console.warn("WARNING: JWT_SECRET not set in development. Using ephemeral dev fallback.");
@@ -45,6 +50,11 @@ const resolveEncryptionKeyBuffer = (): Buffer => {
     return crypto.createHash('sha256').update(raw).digest();
   }
   if (isProduction) {
+    const dbUrl = process.env.DATABASE_URL?.trim();
+    if (dbUrl) {
+      console.warn("WARNING: ENCRYPTION_KEY not set in production. Deriving stable key from DATABASE_URL — please set ENCRYPTION_KEY in Render Environment.");
+      return crypto.createHmac('sha256', dbUrl).update('agri-boutabssil-encryption-key-v1').digest();
+    }
     throw new Error("FATAL: ENCRYPTION_KEY environment variable must be set in production.");
   }
   console.warn("WARNING: ENCRYPTION_KEY not set in development. Using dev-only fallback.");
