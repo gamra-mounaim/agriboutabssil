@@ -15,7 +15,7 @@ FROM node:20-slim AS runtime
 WORKDIR /app
 
 ENV NODE_ENV=production
-ENV NODE_OPTIONS=--max-old-space-size=450
+ENV NODE_OPTIONS=--max-old-space-size=320
 
 COPY package*.json ./
 RUN npm ci --omit=dev && npm cache clean --force
@@ -27,4 +27,4 @@ USER node
 
 EXPOSE 3000
 
-CMD ["npm", "start"]
+CMD ["node", "dist/server.cjs"]

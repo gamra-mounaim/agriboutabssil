@@ -1,7 +1,6 @@
 import express from "express";
 import fs from "fs";
 import "dotenv/config";
-import { createServer as createViteServer } from "vite";
 import path from "path";
 import cors from "cors";
 import nodemailer from "nodemailer";
@@ -4836,6 +4835,7 @@ async function startServer() {
 
   // --- Vite Middleware / Static Serving ---
   if (!isProduction) {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({ server: { middlewareMode: true }, appType: "spa" });
     app.use(vite.middlewares);
     app.get('*', async (req, res, next) => {
@@ -4875,9 +4875,26 @@ async function startServer() {
   });
 
   // Start listening ONLY after all security middleware and routes are mounted
-  app.listen(PORT, "0.0.0.0", () => {
+  const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server listening on port ${PORT}`);
   });
+
+  // Graceful shutdown for Render/Docker deploys and sleep cycles
+  let shuttingDown = false;
+  const gracefulShutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}. Closing HTTP server gracefully...`);
+    server.close(() => {
+      console.log("HTTP server closed cleanly.");
+      process.exit(0);
+    });
+    setTimeout(() => {
+      process.exit(0);
+    }, 5000).unref();
+  };
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
   try {
     console.log("Initializing DB...");
