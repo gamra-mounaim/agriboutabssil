@@ -305,6 +305,78 @@ button:active {
   --card: #231619;
 }
 
+/* 🕌 Mawlid An-Nabawi — Noble Emerald & Soft Gold */
+:root[data-seasonal-theme="mawlid"] {
+  --bg-base: #f2f9f5;
+  --sidebar: #ffffff;
+  --accent: #065f46;
+  --accent-hover: #064e3b;
+  --border-subtle: #d4e8dc;
+  --card: #ffffff;
+}
+.dark[data-seasonal-theme="mawlid"] {
+  --bg-base: #071410;
+  --sidebar: #050f0c;
+  --accent: #34d399;
+  --accent-hover: #10b981;
+  --border-subtle: #1e3b31;
+  --card: #0f241d;
+}
+
+/* ☪️ Hijri New Year — Deep Teal & Antique Gold */
+:root[data-seasonal-theme="hijri_new_year"] {
+  --bg-base: #f1f9f8;
+  --sidebar: #ffffff;
+  --accent: #0f766e;
+  --accent-hover: #115e59;
+  --border-subtle: #cfe7e4;
+  --card: #ffffff;
+}
+.dark[data-seasonal-theme="hijri_new_year"] {
+  --bg-base: #081515;
+  --sidebar: #050e0e;
+  --accent: #2dd4bf;
+  --accent-hover: #14b8a6;
+  --border-subtle: #1e3c3c;
+  --card: #0f2424;
+}
+
+/* 🎉 Gregorian New Year — Royal Midnight Blue & Champagne Gold */
+:root[data-seasonal-theme="new_year"] {
+  --bg-base: #f4f6fb;
+  --sidebar: #ffffff;
+  --accent: #1e3a8a;
+  --accent-hover: #1e40af;
+  --border-subtle: #d8dfef;
+  --card: #ffffff;
+}
+.dark[data-seasonal-theme="new_year"] {
+  --bg-base: #090e1a;
+  --sidebar: #060a13;
+  --accent: #60a5fa;
+  --accent-hover: #3b82f6;
+  --border-subtle: #23304d;
+  --card: #121c33;
+}
+
+/* ⵣ Amazigh New Year (Yennayer) — Cobalt Blue, Emerald & Saffron Gold */
+:root[data-seasonal-theme="amazigh_new_year"] {
+  --bg-base: #f2f8fc;
+  --sidebar: #ffffff;
+  --accent: #0369a1;
+  --accent-hover: #075985;
+  --border-subtle: #d2e4f0;
+  --card: #ffffff;
+}
+.dark[data-seasonal-theme="amazigh_new_year"] {
+  --bg-base: #08131d;
+  --sidebar: #050d14;
+  --accent: #38bdf8;
+  --accent-hover: #0ea5e9;
+  --border-subtle: #1e364a;
+  --card: #0f2130;
+}
+
 /* Subtle GPU-Only Seasonal Animations (Zero Layout Thrashing) */
 @keyframes seasonal-sway {
   0%, 100% { transform: rotate(-3.5deg); }

@@ -4,6 +4,10 @@ export type SeasonalThemePreference =
   | 'ramadan'
   | 'eid_fitr'
   | 'eid_adha'
+  | 'mawlid'
+  | 'hijri_new_year'
+  | 'new_year'
+  | 'amazigh_new_year'
   | 'spring'
   | 'summer'
   | 'autumn'
@@ -111,6 +115,94 @@ export const SEASONAL_THEMES: Record<ResolvedSeasonalTheme, SeasonalThemeMeta> =
     loginBarGradient: 'from-amber-600 via-emerald-500 to-amber-400',
     orbPrimary: 'rgba(217, 119, 6, 0.22)',
     orbSecondary: 'rgba(5, 150, 105, 0.22)'
+  },
+  mawlid: {
+    id: 'mawlid',
+    category: 'occasion',
+    emoji: '🕌',
+    label: { fr: 'Aïd Al-Mawlid', ar: 'عيد المولد النبوي', en: 'Mawlid Nabawi' },
+    subtitle: {
+      fr: 'Émeraude noble & or doux — célébration du Mawlid An-Nabawi',
+      ar: 'أخضر نبيل وذهبي هادئ — ذكرى المولد النبوي الشريف',
+      en: 'Noble emerald & soft gold — Prophet\'s Birthday celebration'
+    },
+    greeting: {
+      fr: 'Aïd Al-Mawlid Mubarak — Que cette fête bénie vous apporte paix et lumière',
+      ar: 'عيد مولد نبوي مبارك سعيد — اللهم صلّ وسلّم على سيدنا محمد',
+      en: 'Eid Al-Mawlid Mubarak — Wishing you blessings, peace and light'
+    },
+    invoiceGreeting: 'Aid Al-Mawlid An-Nabawi Mubarak ! AGRI BOUTABSSIL vous presente ses meilleurs voeux.',
+    swatches: ['#065f46', '#ca8a04', '#f0fdf4'],
+    bannerGradient: 'from-emerald-900 via-emerald-700 to-yellow-600',
+    loginBarGradient: 'from-emerald-600 via-yellow-400 to-emerald-500',
+    orbPrimary: 'rgba(16, 185, 129, 0.22)',
+    orbSecondary: 'rgba(202, 138, 4, 0.20)'
+  },
+  hijri_new_year: {
+    id: 'hijri_new_year',
+    category: 'occasion',
+    emoji: '☪️',
+    label: { fr: 'Nouvel An Hégirien', ar: 'رأس السنة الهجرية', en: 'Hijri New Year' },
+    subtitle: {
+      fr: 'Turquoise profond & bronze doré — 1er Mouharram',
+      ar: 'فيروزي عميق وذهبي عتيق — فاتح محرم الحرام',
+      en: 'Deep teal & antique gold — 1st of Muharram'
+    },
+    greeting: {
+      fr: 'Bonne Année Hégirienne — Que cette nouvelle année apporte paix et baraka',
+      ar: 'سنة هجرية سعيدة — أعادها الله علينا وعليكم بالخير واليُمن والبركات',
+      en: 'Happy Islamic New Year — Wishing you peace, blessings and baraka'
+    },
+    invoiceGreeting: 'Bonne Annee Hegirienne ! AGRI BOUTABSSIL vous souhaite paix, sante et baraka.',
+    swatches: ['#0f766e', '#d97706', '#f0fdfa'],
+    bannerGradient: 'from-teal-900 via-emerald-800 to-amber-700',
+    loginBarGradient: 'from-teal-500 via-amber-400 to-emerald-600',
+    orbPrimary: 'rgba(13, 148, 136, 0.22)',
+    orbSecondary: 'rgba(217, 119, 6, 0.20)'
+  },
+  new_year: {
+    id: 'new_year',
+    category: 'occasion',
+    emoji: '🎉',
+    label: { fr: 'Nouvel An', ar: 'رأس السنة الميلادية', en: 'New Year' },
+    subtitle: {
+      fr: 'Bleu nuit royal & or champagne — célébration du Nouvel An',
+      ar: 'أزرق ملكي ليلي وذهبي احتفالي — حلول السنة الميلادية الجديدة',
+      en: 'Royal midnight blue & champagne gold — New Year celebration'
+    },
+    greeting: {
+      fr: 'Bonne Année ! Meilleurs vœux de santé, réussite et prospérité',
+      ar: 'سنة ميلادية سعيدة — كل عام وأنتم بألف خير ونجاح وتوفيق',
+      en: 'Happy New Year! Wishing you health, success and prosperity'
+    },
+    invoiceGreeting: 'Bonne et heureuse annee ! AGRI BOUTABSSIL vous souhaite succes et prosperite.',
+    swatches: ['#1e3a8a', '#d97706', '#f8fafc'],
+    bannerGradient: 'from-indigo-900 via-blue-800 to-amber-600',
+    loginBarGradient: 'from-indigo-500 via-amber-400 to-blue-600',
+    orbPrimary: 'rgba(59, 130, 246, 0.22)',
+    orbSecondary: 'rgba(217, 119, 6, 0.20)'
+  },
+  amazigh_new_year: {
+    id: 'amazigh_new_year',
+    category: 'occasion',
+    emoji: 'ⵣ',
+    label: { fr: 'Yennayer (Amazigh)', ar: 'السنة الأمازيغية', en: 'Amazigh New Year' },
+    subtitle: {
+      fr: 'Bleu cobalt, vert & safran doré — Assegas Ameggaz',
+      ar: 'أزرق أطلسي وأخضر وزعفراني ذهبي — أسكاس أماكاز',
+      en: 'Cobalt blue, green & saffron gold — Assegas Ameggaz'
+    },
+    greeting: {
+      fr: 'Assegas Ameggaz — Joyeux Nouvel An Amazigh (Yennayer)',
+      ar: 'أسكاس أماكاز — سنة أمازيغية سعيدة بالخير والبركة (إيض يناير)',
+      en: 'Assegas Ameggaz — Happy Amazigh New Year (Yennayer)'
+    },
+    invoiceGreeting: 'Assegas Ameggaz ! AGRI BOUTABSSIL vous souhaite un joyeux Nouvel An Amazigh.',
+    swatches: ['#0369a1', '#d97706', '#16a34a'],
+    bannerGradient: 'from-sky-700 via-emerald-600 to-amber-500',
+    loginBarGradient: 'from-sky-500 via-emerald-500 to-amber-400',
+    orbPrimary: 'rgba(2, 132, 199, 0.22)',
+    orbSecondary: 'rgba(217, 119, 6, 0.20)'
   },
   spring: {
     id: 'spring',
@@ -276,13 +368,25 @@ export function detectAutoSeasonalTheme(date: Date = new Date()): ResolvedSeason
     if (hijri.month === 9) return 'ramadan'; // Entire month of Ramadan
     if (hijri.month === 10 && hijri.day >= 1 && hijri.day <= 5) return 'eid_fitr'; // Eid Al-Fitr (1–5 Shawwal)
     if (hijri.month === 12 && hijri.day >= 8 && hijri.day <= 14) return 'eid_adha'; // Eid Al-Adha (8–14 Dhu al-Hijjah)
+    if (hijri.month === 3 && hijri.day >= 11 && hijri.day <= 14) return 'mawlid'; // Mawlid Nabawi (11–14 Rabi' al-Awwal)
+    if (hijri.month === 1 && hijri.day >= 1 && hijri.day <= 3) return 'hijri_new_year'; // Hijri New Year (1–3 Muharram)
   }
 
-  // 2. Check Moroccan National Holidays (Casablanca date)
+  // 2. Check Fixed Cultural & Moroccan National Holidays (Casablanca date)
   const dateStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Casablanca' }).format(date);
   const [, mStr, dStr] = dateStr.split('-');
   const month = parseInt(mStr, 10);
   const day = parseInt(dStr, 10);
+
+  // Gregorian New Year (31 Dec – 2 Jan)
+  if ((month === 12 && day === 31) || (month === 1 && day >= 1 && day <= 2)) {
+    return 'new_year';
+  }
+
+  // Amazigh New Year / Yennayer (13–15 Jan, official Moroccan holiday on 14 Jan)
+  if (month === 1 && day >= 13 && day <= 15) {
+    return 'amazigh_new_year';
+  }
 
   if (
     (month === 7 && day >= 29 && day <= 31) ||   // Fête du Trône (30 juillet)

@@ -184,6 +184,71 @@ export function SeasonalAmbientLayer({
           />
         </svg>
       )}
+
+      {/* 🕌 MAWLID & ☪️ HIJRI NEW YEAR: Subtle Crescent + Geometric Zellige Sparkles */}
+      {(themeId === 'mawlid' || themeId === 'hijri_new_year') && (
+        <>
+          <svg className="absolute top-2 right-12 opacity-22 dark:opacity-35 w-40 h-40" viewBox="0 0 160 160" fill="none">
+            <g stroke={themeId === 'mawlid' ? '#10b981' : '#0d9488'} strokeWidth="1.2">
+              <rect x="44" y="44" width="72" height="72" rx="6" />
+              <rect x="44" y="44" width="72" height="72" rx="6" transform="rotate(45 80 80)" />
+              <circle cx="80" cy="80" r="24" stroke="#ca8a04" strokeDasharray="3 3" />
+            </g>
+            <path
+              d="M92 66A16 16 0 1 1 72 86A12 12 0 0 0 92 66Z"
+              fill="#eab308"
+              fillOpacity="0.35"
+              stroke="#ca8a04"
+              strokeWidth="1.1"
+            />
+          </svg>
+          <div className="absolute top-7 right-52 flex gap-5 opacity-55">
+            <svg width="13" height="13" viewBox="0 0 14 14" fill="#eab308" className="animate-seasonal-twinkle">
+              <path d="M7 0L8.6 5.4L14 7L8.6 8.6L7 14L5.4 8.6L0 7L5.4 5.4L7 0Z" />
+            </svg>
+            <svg width="9" height="9" viewBox="0 0 14 14" fill="#10b981" className="animate-seasonal-twinkle" style={{ animationDelay: '-1.6s' }}>
+              <path d="M7 0L8.6 5.4L14 7L8.6 8.6L7 14L5.4 8.6L0 7L5.4 5.4L7 0Z" />
+            </svg>
+          </div>
+        </>
+      )}
+
+      {/* 🎉 GREGORIAN NEW YEAR: Champagne Gold & Sapphire Starbursts */}
+      {themeId === 'new_year' && (
+        <div className="absolute top-4 right-14 flex items-start gap-8 opacity-55 dark:opacity-75">
+          {[
+            { size: 20, color: '#f59e0b', delay: '0s' },
+            { size: 12, color: '#60a5fa', delay: '-1.1s' },
+            { size: 16, color: '#fbbf24', delay: '-2.1s' },
+            { size: 10, color: '#93c5fd', delay: '-0.6s' }
+          ].map((s, i) => (
+            <svg
+              key={i}
+              width={s.size}
+              height={s.size}
+              viewBox="0 0 20 20"
+              fill={s.color}
+              className={i % 2 === 0 ? 'animate-seasonal-twinkle' : 'animate-seasonal-float'}
+              style={{ animationDelay: s.delay, marginTop: `${(i % 3) * 14}px` }}
+            >
+              <path d="M10 0L12 7.5L20 10L12 12.5L10 20L8 12.5L0 10L8 7.5L10 0Z" />
+            </svg>
+          ))}
+        </div>
+      )}
+
+      {/* ⵣ AMAZIGH NEW YEAR (YENNAYER): Subtle Geometric Tifinagh / Diamond Motifs */}
+      {themeId === 'amazigh_new_year' && (
+        <svg className="absolute top-3 right-12 w-36 h-24 opacity-28 dark:opacity-45 animate-seasonal-float" viewBox="0 0 140 90" fill="none">
+          <g strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+            <line x1="70" y1="12" x2="70" y2="78" stroke="#d97706" />
+            <path d="M50 18C50 30 62 36 70 36C78 36 90 30 90 18" stroke="#0284c7" />
+            <path d="M50 72C50 60 62 54 70 54C78 54 90 60 90 72" stroke="#16a34a" />
+            <polygon points="24,45 34,35 44,45 34,55" stroke="#0284c7" strokeWidth="1.6" />
+            <polygon points="96,45 106,35 116,45 106,55" stroke="#16a34a" strokeWidth="1.6" />
+          </g>
+        </svg>
+      )}
     </div>
   );
 }

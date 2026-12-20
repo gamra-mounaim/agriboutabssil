@@ -166,6 +166,7 @@ export const settingsSchema = z.object({
   autoBackup: z.boolean().optional(),
   seasonalTheme: z.enum([
     'auto', 'default', 'ramadan', 'eid_fitr', 'eid_adha',
+    'mawlid', 'hijri_new_year', 'new_year', 'amazigh_new_year',
     'spring', 'summer', 'autumn', 'winter', 'national'
   ]).optional(),
   seasonalEffects: z.boolean().optional(),
