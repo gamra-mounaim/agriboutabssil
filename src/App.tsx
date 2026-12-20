@@ -31,6 +31,7 @@ import {
   Printer,
   Edit2,
   Eye,
+  EyeOff,
   X,
   CalendarClock,
   ArrowRightLeft,
@@ -127,6 +128,7 @@ export default function App() {
   const [signingIn, setSigningIn] = useState(false);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [profileReady, setProfileReady] = useState(false);
   const [view, setView] = useState<View>('pos');
   const { products, categories, customers, suppliers, sales, checks, payments, activities, notifications, appUsers, settings, message, stats, latestBackup, setMessage, fetchData: refreshData, markNotificationRead: markAsRead, markAllNotificationsRead: markAllAsRead } = useStore();
@@ -688,83 +690,288 @@ export default function App() {
   }
 
   if (!user) {
+    const activeSeason = SEASONAL_THEMES[seasonalConfig.theme];
+    const seasonAccent = activeSeason.swatches[0];
+    const showSeason = seasonalConfig.effects && seasonalConfig.theme !== 'default';
+    const isRtl = language === 'ar';
+
+    const copy = {
+      title: language === 'ar' ? 'تسجيل الدخول' : language === 'en' ? 'Sign in' : 'Connexion',
+      subtitle: language === 'ar'
+        ? 'سجّل الدخول إلى مساحة العمل الآمنة'
+        : language === 'en'
+          ? 'Access your secure workspace'
+          : 'Accédez à votre espace sécurisé',
+      heroSub: language === 'ar'
+        ? 'الضخ الشمسي والسقي'
+        : language === 'en'
+          ? 'Solar Pumping & Irrigation'
+          : 'Pompage Solaire & Irrigation',
+      secureNote: language === 'ar'
+        ? 'جلسة آمنة • النظام v3.0'
+        : language === 'en'
+          ? 'Secure session • System v3.0'
+          : 'Session sécurisée • Système v3.0',
+      showPass: language === 'ar' ? 'إظهار كلمة المرور' : language === 'en' ? 'Show password' : 'Afficher le mot de passe',
+      hidePass: language === 'ar' ? 'إخفاء كلمة المرور' : language === 'en' ? 'Hide password' : 'Masquer le mot de passe',
+      toggleTheme: theme === 'dark'
+        ? (language === 'ar' ? 'الوضع النهاري' : language === 'en' ? 'Light mode' : 'Mode clair')
+        : (language === 'ar' ? 'الوضع الليلي' : language === 'en' ? 'Dark mode' : 'Mode sombre'),
+      signingInLabel: language === 'ar' ? 'جاري الدخول...' : language === 'en' ? 'Signing in...' : 'Connexion...'
+    };
+
     return (
-      <div className="h-screen w-screen flex flex-col items-center justify-center relative overflow-hidden bg-slate-900 text-text-main">
-        {/* Crystal Clear Farm & Solar Pumping Background Image */}
-        <div 
-          className="absolute inset-0 bg-cover bg-center bg-no-repeat filter brightness-[0.92] contrast-[1.08] transition-all duration-700"
-          style={{ backgroundImage: `url('/agri-bg-showcase.jpg')` }}
+      <div className="min-h-screen w-screen flex items-center justify-center lg:justify-end relative overflow-hidden bg-slate-950 p-4 sm:p-6 lg:p-7 xl:p-8 select-none">
+        {/* Crisp Golden-Morning Moroccan Solar Pumping Background */}
+        <div
+          className="absolute inset-0 bg-cover bg-center lg:bg-[32%_center] bg-no-repeat filter brightness-[0.95] contrast-[1.03] dark:brightness-[0.72] dark:contrast-[1.06] transition-all duration-700 scale-[1.01]"
+          style={{ backgroundImage: `url('/agri-login-hero.jpg')` }}
         />
-        {/* Soft elegant vignette so products and farm remain fully visible */}
-        <div className="absolute inset-0 bg-gradient-to-b from-black/25 via-transparent to-black/45 pointer-events-none" />
 
-        {/* Modern Ambient Background Glows */}
+        {/* Editorial Vignette Scrims (Keep farmer & pumps crystal clear, ensure crisp text contrast) */}
+        <div className="absolute inset-0 bg-gradient-to-t from-slate-950/75 via-slate-950/15 to-slate-950/15 pointer-events-none" />
+        <div className="hidden lg:block absolute inset-0 bg-gradient-to-r from-slate-950/45 via-transparent to-slate-950/30 pointer-events-none" />
+
+        {/* Subtle Seasonal Ambient Layer */}
         <SeasonalAmbientLayer themeId={seasonalConfig.theme} enabled={seasonalConfig.effects} />
-        <div
-          className="absolute top-[-15%] left-[-10%] w-[50vw] h-[50vw] rounded-full mix-blend-screen filter blur-[100px] opacity-65 animate-pulse-slow pointer-events-none transition-colors duration-700"
-          style={{ backgroundColor: SEASONAL_THEMES[seasonalConfig.theme].orbPrimary }}
-        />
-        <div
-          className="absolute bottom-[-15%] right-[-10%] w-[50vw] h-[50vw] rounded-full mix-blend-screen filter blur-[100px] opacity-65 pointer-events-none transition-colors duration-700"
-          style={{ backgroundColor: SEASONAL_THEMES[seasonalConfig.theme].orbSecondary }}
-        />
-        
-        <div className="w-full max-w-md space-y-8 bg-white/90 dark:bg-slate-900/90 backdrop-blur-2xl p-10 rounded-[2.5rem] border border-white/40 dark:border-white/10 shadow-[0_20px_60px_rgba(0,0,0,0.4)] relative z-10 group">
-          <div className={cn("absolute top-0 left-0 w-full h-1.5 bg-gradient-to-r opacity-85 group-hover:opacity-100 transition-all duration-500 rounded-t-[2.5rem]", SEASONAL_THEMES[seasonalConfig.theme].loginBarGradient)} />
-          
-          <div className="text-center space-y-4">
-            <div className="inline-flex p-3 rounded-2xl bg-white border border-border-subtle mb-2 overflow-hidden w-48 h-20 items-center justify-center shadow-xl mx-auto group-hover:scale-105 transition-transform duration-500 ease-out">
-              <Logo className="w-full h-full object-contain" />
-            </div>
-            <p className="text-text-secondary text-[10px] font-bold uppercase tracking-[0.2em] mt-2 bg-text-secondary/5 py-1.5 px-4 rounded-full inline-block border border-border-subtle backdrop-blur-sm">
-              {t.tagline}
-            </p>
-            <SeasonalLoginBadge themeId={seasonalConfig.theme} language={language} enabled={seasonalConfig.effects} />
-          </div>
 
-          <form onSubmit={handleTraditionalLogin} className="space-y-6 mt-8">
-            <div className="space-y-2 relative">
-              <label className="text-[10px] font-black uppercase tracking-widest text-text-secondary ml-2">{(t as any).username}</label>
-              <div className="relative flex items-center group/input">
-                <User className={cn("absolute w-5 h-5 text-text-secondary group-focus-within/input:text-accent transition-colors", language === 'ar' ? "right-4" : "left-4")} />
-                <input 
-                  type="text"
-                  value={username}
-                  onChange={e => setUsername(e.target.value)}
-                  disabled={signingIn}
-                  className={cn("w-full bg-bg-base/50 border-2 border-border-subtle rounded-2xl py-4 text-sm focus:border-accent focus:bg-bg-base outline-none font-semibold transition-all text-text-main placeholder-text-secondary/50", language === 'ar' ? "pr-12 text-right" : "pl-12")}
-                  placeholder={(t as any).username}
-                  required
-                />
+        {/* Bottom-Left Editorial Brand Showcase (Desktop) */}
+        <motion.div
+          initial={{ opacity: 0, y: 18 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.65, ease: [0.22, 1, 0.36, 1] }}
+          dir={isRtl ? 'rtl' : 'ltr'}
+          className="hidden lg:flex flex-col items-start gap-3 absolute bottom-10 left-10 xl:bottom-12 xl:left-12 z-10 max-w-xl"
+        >
+          {showSeason ? (
+            <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-white/90 dark:bg-slate-900/80 backdrop-blur-md border border-white/60 dark:border-white/15 shadow-lg">
+              <span className="text-sm leading-none">{activeSeason.emoji}</span>
+              <span className="text-xs font-bold text-slate-900 dark:text-white tracking-tight">
+                {activeSeason.label[language] || activeSeason.label.fr}
+              </span>
+              {activeSeason.greeting && (
+                <>
+                  <span className="w-1 h-1 rounded-full bg-slate-400/70" />
+                  <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300 truncate max-w-[290px]">
+                    {activeSeason.greeting[language] || activeSeason.greeting.fr}
+                  </span>
+                </>
+              )}
+            </div>
+          ) : (
+            <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-white/90 dark:bg-slate-900/80 backdrop-blur-md border border-white/60 dark:border-white/15 shadow-lg">
+              <span className="w-2 h-2 rounded-full bg-emerald-500" />
+              <span className="text-xs font-bold text-slate-900 dark:text-white">
+                AGRI BOUTABSSIL • Maroc
+              </span>
+            </div>
+          )}
+
+          <h1 className="text-4xl xl:text-[2.85rem] font-extrabold tracking-tight text-white leading-none drop-shadow-[0_2px_18px_rgba(0,0,0,0.45)]">
+            AGRI BOUTABSSIL
+          </h1>
+          <p className="text-sm xl:text-[15px] font-medium text-white/90 drop-shadow-[0_1px_10px_rgba(0,0,0,0.5)]">
+            {t.tagline} <span className="mx-1.5 opacity-60">•</span> {copy.heroSub}
+          </p>
+        </motion.div>
+
+        {/* Right-Side Floating Frosted-Glass Login Dock */}
+        <motion.div
+          initial={{ opacity: 0, x: 24, scale: 0.98 }}
+          animate={{ opacity: 1, x: 0, scale: 1 }}
+          transition={{ duration: 0.55, ease: [0.22, 1, 0.36, 1] }}
+          className="relative z-10 w-full max-w-[430px] lg:w-[410px] xl:w-[435px] lg:h-[calc(100vh-3.5rem)] xl:h-[calc(100vh-4rem)] lg:max-h-[760px] flex flex-col justify-between bg-white/92 dark:bg-slate-900/88 backdrop-blur-2xl rounded-[2rem] border border-white/75 dark:border-white/12 shadow-[0_24px_70px_rgba(15,23,42,0.32)] dark:shadow-[0_28px_80px_rgba(0,0,0,0.68)] overflow-hidden"
+        >
+          {/* Ultra-slim Seasonal Accent Hairline tucked cleanly inside rounded top */}
+          <div
+            className={cn(
+              "h-[3px] w-full shrink-0 bg-gradient-to-r transition-all duration-700",
+              activeSeason.loginBarGradient
+            )}
+          />
+
+          <div className="flex-1 flex flex-col justify-between p-7 sm:p-9 lg:p-10">
+            {/* Top Utility Bar: Brand Logo + Language Switcher + Dark/Light Toggle */}
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center rounded-xl transition-colors dark:bg-white/95 dark:px-2.5 dark:py-1">
+                <Logo className="h-9 sm:h-10 w-auto object-contain" />
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <div className="inline-flex items-center p-0.5 rounded-xl bg-slate-100/90 dark:bg-slate-800/90 border border-slate-200/80 dark:border-slate-700/80">
+                  {(['fr', 'ar', 'en'] as Language[]).map((lang) => (
+                    <button
+                      key={lang}
+                      type="button"
+                      onClick={() => {
+                        setAuthLanguage(lang);
+                        localStorage.setItem('lang', lang);
+                      }}
+                      className={cn(
+                        "px-2 py-1 text-[10px] font-bold uppercase rounded-lg transition-all",
+                        language === lang
+                          ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-xs"
+                          : "text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
+                      )}
+                    >
+                      {lang.toUpperCase()}
+                    </button>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+                  title={copy.toggleTheme}
+                  aria-label={copy.toggleTheme}
+                  className="p-2 rounded-xl bg-slate-100/90 dark:bg-slate-800/90 border border-slate-200/80 dark:border-slate-700/80 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white transition-colors"
+                >
+                  {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+                </button>
               </div>
             </div>
-            <div className="space-y-2 relative">
-              <label className="text-[10px] font-black uppercase tracking-widest text-text-secondary ml-2">{(t as any).password}</label>
-              <div className="relative flex items-center group/input">
-                <Lock className={cn("absolute w-5 h-5 text-text-secondary group-focus-within/input:text-accent transition-colors", language === 'ar' ? "right-4" : "left-4")} />
-                <input 
-                  type="password"
-                  value={password}
-                  onChange={e => setPassword(e.target.value)}
-                  disabled={signingIn}
-                  className={cn("w-full bg-bg-base/50 border-2 border-border-subtle rounded-2xl py-4 text-sm focus:border-accent focus:bg-bg-base outline-none font-semibold transition-all text-text-main placeholder-text-secondary/50", language === 'ar' ? "pr-12 text-right" : "pl-12")}
-                  placeholder="••••••••"
-                  required
-                />
+
+            {/* Centered Sign-In Form */}
+            <div dir={isRtl ? 'rtl' : 'ltr'} className="my-8 lg:my-0 space-y-6">
+              <div className="space-y-1.5 text-center">
+                <h2 className="text-[1.75rem] sm:text-3xl font-extrabold tracking-tight text-slate-900 dark:text-white leading-tight">
+                  {copy.title}
+                </h2>
+                <p className="text-sm font-medium text-slate-500 dark:text-slate-400">
+                  {copy.subtitle}
+                </p>
+
+                {/* Mobile/Tablet Seasonal Pill */}
+                {showSeason && (
+                  <div className="lg:hidden pt-2 flex justify-center">
+                    <span
+                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold border"
+                      style={{
+                        backgroundColor: `${seasonAccent}14`,
+                        borderColor: `${seasonAccent}35`,
+                        color: theme === 'dark' ? activeSeason.swatches[1] : seasonAccent
+                      }}
+                    >
+                      <span>{activeSeason.emoji}</span>
+                      <span>{activeSeason.label[language] || activeSeason.label.fr}</span>
+                    </span>
+                  </div>
+                )}
               </div>
+
+              <form onSubmit={handleTraditionalLogin} className="space-y-4">
+                {/* Username */}
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="login-username"
+                    className="block text-[11px] font-bold uppercase tracking-[0.12em] text-slate-500 dark:text-slate-400 px-1"
+                  >
+                    {(t as any).username}
+                  </label>
+                  <div className="relative flex items-center">
+                    <User
+                      className={cn(
+                        "absolute w-[18px] h-[18px] text-slate-400 dark:text-slate-500 pointer-events-none",
+                        isRtl ? "right-4" : "left-4"
+                      )}
+                    />
+                    <input
+                      id="login-username"
+                      type="text"
+                      value={username}
+                      onChange={e => setUsername(e.target.value)}
+                      disabled={signingIn}
+                      autoComplete="username"
+                      className={cn(
+                        "w-full bg-white dark:bg-slate-800/85 border border-slate-200 dark:border-slate-700 rounded-2xl py-3.5 text-sm font-semibold text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 shadow-[0_1px_2px_rgba(15,23,42,0.04)] transition-all",
+                        isRtl ? "pr-11 pl-4 text-right" : "pl-11 pr-4"
+                      )}
+                      placeholder={(t as any).username}
+                      required
+                    />
+                  </div>
+                </div>
+
+                {/* Password with Show/Hide Toggle */}
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="login-password"
+                    className="block text-[11px] font-bold uppercase tracking-[0.12em] text-slate-500 dark:text-slate-400 px-1"
+                  >
+                    {(t as any).password}
+                  </label>
+                  <div className="relative flex items-center">
+                    <Lock
+                      className={cn(
+                        "absolute w-[18px] h-[18px] text-slate-400 dark:text-slate-500 pointer-events-none",
+                        isRtl ? "right-4" : "left-4"
+                      )}
+                    />
+                    <input
+                      id="login-password"
+                      type={showPassword ? 'text' : 'password'}
+                      value={password}
+                      onChange={e => setPassword(e.target.value)}
+                      disabled={signingIn}
+                      autoComplete="current-password"
+                      className={cn(
+                        "w-full bg-white dark:bg-slate-800/85 border border-slate-200 dark:border-slate-700 rounded-2xl py-3.5 text-sm font-semibold text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 shadow-[0_1px_2px_rgba(15,23,42,0.04)] transition-all",
+                        isRtl ? "pr-11 pl-11 text-right" : "pl-11 pr-11"
+                      )}
+                      placeholder="••••••••••"
+                      required
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword(prev => !prev)}
+                      tabIndex={-1}
+                      aria-label={showPassword ? copy.hidePass : copy.showPass}
+                      title={showPassword ? copy.hidePass : copy.showPass}
+                      className={cn(
+                        "absolute p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:text-slate-500 dark:hover:text-slate-200 transition-colors",
+                        isRtl ? "left-2.5" : "right-2.5"
+                      )}
+                    >
+                      {showPassword ? <EyeOff className="w-[18px] h-[18px]" /> : <Eye className="w-[18px] h-[18px]" />}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Primary Seasonal-Adaptive CTA */}
+                <button
+                  type="submit"
+                  disabled={signingIn}
+                  style={{
+                    backgroundColor: seasonAccent,
+                    boxShadow: `0 12px 26px -10px ${seasonAccent}90`
+                  }}
+                  className="w-full mt-2 text-white font-bold py-3.5 px-5 rounded-2xl hover:brightness-110 active:scale-[0.985] transition-all flex items-center justify-center gap-2 disabled:opacity-70 text-xs tracking-[0.14em] uppercase cursor-pointer"
+                >
+                  {signingIn ? (
+                    <>
+                      <span className="w-4 h-4 border-2 border-white/40 border-t-white rounded-full animate-spin" />
+                      <span>{copy.signingInLabel}</span>
+                    </>
+                  ) : (
+                    <>
+                      <span>{(t as any).accessTerminal}</span>
+                      <ArrowRight className={cn("w-4 h-4 transition-transform", isRtl && "rotate-180")} />
+                    </>
+                  )}
+                </button>
+              </form>
             </div>
-            <button
-              type="submit"
-              disabled={signingIn}
-              className="w-full bg-accent hover:bg-accent-hover text-white font-black py-4 rounded-2xl active:scale-[0.98] transition-all flex items-center justify-center gap-2 disabled:opacity-70 text-[11px] tracking-[0.2em] uppercase shadow-[0_0_20px_rgba(16,185,129,0.3)] hover:shadow-[0_0_30px_rgba(16,185,129,0.5)] mt-4"
+
+            {/* Bottom Security Footer */}
+            <div
+              dir={isRtl ? 'rtl' : 'ltr'}
+              className="pt-4 border-t border-slate-200/80 dark:border-slate-800/80 flex items-center justify-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400"
             >
-              {signingIn ? '...' : (t as any).accessTerminal}
-            </button>
-          </form>
-        </div>
-        <p className="mt-8 text-[9px] text-text-secondary font-mono tracking-[0.3em] opacity-40 uppercase z-10 font-bold">
-          SECURE_TERMINAL_V3.0 • ENCRYPTED_SESSION
-        </p>
+              <ShieldCheck className="w-4 h-4 shrink-0" style={{ color: seasonAccent }} />
+              <span>{copy.secureNote}</span>
+            </div>
+          </div>
+        </motion.div>
       </div>
     );
   }
