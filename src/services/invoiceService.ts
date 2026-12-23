@@ -44,7 +44,9 @@ interface InvoiceData {
 
 // Helper to render text (especially Arabic) to a high-quality data URL via canvas
 const renderTextToImg = (text: string, options: { size: number, bold?: boolean, color?: string, align?: string }): string => {
-  const { size, bold = false, color = '#1a1a1a', align = 'right' } = options;
+  const safeText = String(text ?? '');
+  if (!safeText.trim()) return '';
+  const { size, bold = false, color = '#1a1a1a' } = options;
   const canvas = document.createElement('canvas');
   const ctx = canvas.getContext('2d');
   if (!ctx) return '';
@@ -52,25 +54,29 @@ const renderTextToImg = (text: string, options: { size: number, bold?: boolean, 
   // Use a scale factor for higher resolution
   const scale = 4;
   const fontSize = size * scale;
+  const fontSpec = `${bold ? 'bold' : 'normal'} ${fontSize}px "Inter", "Segoe UI", "Tahoma", "Arial", sans-serif`;
+  const isArabicText = containsArabic(safeText);
   
-  // Try to use a font that likely has Arabic support on the system
-  ctx.font = `${bold ? 'bold' : 'normal'} ${fontSize}px "Inter", "Segoe UI", "Tahoma", "Arial", sans-serif`;
+  ctx.font = fontSpec;
+  if (isArabicText && 'direction' in ctx) {
+    (ctx as any).direction = 'rtl';
+  }
   
-  const metrics = ctx.measureText(text);
+  const metrics = ctx.measureText(safeText);
   const padding = 10;
-  canvas.width = metrics.width + padding;
-  canvas.height = fontSize * 1.5;
+  canvas.width = Math.max(1, Math.ceil(metrics.width + padding));
+  canvas.height = Math.max(1, Math.ceil(fontSize * 1.5));
 
-  // Re-set font after canvas resize
-  ctx.font = `${bold ? 'bold' : 'normal'} ${fontSize}px "Inter", "Segoe UI", "Tahoma", "Arial", sans-serif`;
+  // Re-set font/direction after canvas resize
+  ctx.font = fontSpec;
+  if (isArabicText && 'direction' in ctx) {
+    (ctx as any).direction = 'rtl';
+  }
   ctx.fillStyle = color;
   ctx.textBaseline = 'middle';
-  
-  // Clean background (transparent)
   ctx.clearRect(0, 0, canvas.width, canvas.height);
-  
-  // Draw text
-  ctx.fillText(text, padding / 2, canvas.height / 2);
+  ctx.textAlign = isArabicText ? 'right' : 'left';
+  ctx.fillText(safeText, isArabicText ? canvas.width - padding / 2 : padding / 2, canvas.height / 2);
   
   return canvas.toDataURL('image/png');
 };
@@ -95,7 +101,9 @@ const drawArabicCell = (doc: jsPDF, data: any, color?: string) => {
       bold: data.cell.styles.fontStyle === 'bold', 
       color: textColor 
     });
+    if (!imgData) return;
     const imgProps = (doc as any).getImageProperties(imgData);
+    if (!imgProps?.width || !imgProps?.height) return;
     const padding = 2;
     const cellW = data.cell.width - padding * 2;
     const cellH = data.cell.height - padding * 2;
@@ -169,16 +177,18 @@ export const generateInvoicePDF = (data: InvoiceData, language: string = 'en', s
   doc.setTextColor(15, 23, 42);
   doc.text(docTitle, pageWidth - margin, 19, { align: 'right' });
 
+  const safeSaleId = String(data.saleId || '00000000').slice(0, 8).toUpperCase();
   const invoiceNum = isProforma
-    ? (data.invoiceNumber ? `DEV-${data.invoiceNumber}` : data.saleId.slice(0, 8).toUpperCase())
-    : (data.invoiceNumber ? `INV-${data.invoiceNumber.toString().padStart(5, '0')}` : data.saleId.slice(0, 8).toUpperCase());
+    ? (data.invoiceNumber ? `DEV-${data.invoiceNumber}` : safeSaleId)
+    : (data.invoiceNumber ? `INV-${data.invoiceNumber.toString().padStart(5, '0')}` : safeSaleId);
 
   doc.setFontSize(9);
   doc.setFont('helvetica', 'bold');
   doc.setTextColor(51, 65, 85);
   doc.text(`N° Facture: ${invoiceNum}`, pageWidth - margin, 26, { align: 'right' });
 
-  const invoiceDate = data.date ? new Date(data.date) : new Date();
+  const parsedInvoiceDate = data.date ? new Date(data.date) : new Date();
+  const invoiceDate = Number.isNaN(parsedInvoiceDate.getTime()) ? new Date() : parsedInvoiceDate;
   const dateStr = invoiceDate.toLocaleDateString('fr-FR', { day: '2-digit', month: 'long', year: 'numeric' });
   doc.setFontSize(8.5);
   doc.setFont('helvetica', 'normal');
@@ -494,7 +504,7 @@ interface ReportData {
   entityName: string;
   remainingDebt: number;
   transactions: { 
-    type: 'DEBT' | 'PAYMENT'; 
+    type: 'DEBT' | 'PAYMENT' | 'DEBT_REDUCTION' | 'RETURN' | string; 
     amount: number; 
     date: string; 
     description: string;
@@ -564,7 +574,20 @@ export const generateStatementPDF = (data: ReportData, language: string = 'en', 
   doc.setFontSize(14);
   doc.setTextColor(30, 41, 59);
   doc.setFont('helvetica', 'bold');
-  doc.text(data.entityName, margin, currentY + 8);
+  const safeEntityName = String(data.entityName || 'Client');
+  if (containsArabic(safeEntityName)) {
+    const nameImg = renderTextToImg(safeEntityName, { size: 12, bold: true, color: '#1e293b' });
+    if (nameImg) {
+      const nProps = (doc as any).getImageProperties(nameImg);
+      if (nProps?.height) {
+        const h = 6;
+        const w = Math.min(90, (nProps.width * h) / nProps.height);
+        doc.addImage(nameImg, 'PNG', margin, currentY + 3, w, h);
+      }
+    }
+  } else {
+    doc.text(safeEntityName, margin, currentY + 8);
+  }
 
   // Remaining Debt
   const balanceX = pageWidth - margin - 60;
@@ -574,7 +597,7 @@ export const generateStatementPDF = (data: ReportData, language: string = 'en', 
   doc.setTextColor(153, 27, 27);
   doc.text('SOLDE DUE:', balanceX + 30, currentY + 5, { align: 'center' });
   doc.setFontSize(14);
-  doc.text(`${data.remainingDebt.toFixed(2)} DH`, balanceX + 30, currentY + 15, { align: 'center' });
+  doc.text(`${Number(data.remainingDebt || 0).toFixed(2)} DH`, balanceX + 30, currentY + 15, { align: 'center' });
 
   currentY += 35;
 
@@ -582,18 +605,24 @@ export const generateStatementPDF = (data: ReportData, language: string = 'en', 
   autoTable(doc, {
     startY: currentY,
     head: [['Date', 'Description', 'Montant']],
-    body: data.transactions.map(t => [
-      new Date(t.date).toLocaleDateString('fr-FR'),
-      t.description,
-      `${t.type === 'PAYMENT' ? '-' : '+'}${t.amount.toFixed(2)} DH`
-    ]),
+    body: (data.transactions || []).map(t => {
+      const dt = t.date ? new Date(t.date) : null;
+      const dtStr = dt && !Number.isNaN(dt.getTime()) ? dt.toLocaleDateString('fr-FR') : '-';
+      return [
+        dtStr,
+        String(t.description || ''),
+        `${t.type === 'PAYMENT' || t.type === 'DEBT_REDUCTION' ? '-' : '+'}${Number(t.amount || 0).toFixed(2)} DH`
+      ];
+    }),
     theme: 'grid',
     headStyles: { fillColor: [71, 85, 105], textColor: 255 },
     styles: { fontSize: 8, cellPadding: 3 },
     columnStyles: { 
       0: { cellWidth: 30, halign: 'center' },
       2: { cellWidth: 40, halign: 'right' } 
-    }
+    },
+    didParseCell: (cellData: any) => prepareArabicCell(cellData),
+    didDrawCell: (cellData: any) => drawArabicCell(doc, cellData)
   });
 
   // Footer
@@ -601,7 +630,7 @@ export const generateStatementPDF = (data: ReportData, language: string = 'en', 
   doc.setTextColor(148, 163, 184);
   doc.text(`${shopName} - ${SHOP_DETAILS.tagline || 'SOLUTIONS AGRICOLES & INDUSTRIELLES'}`, pageWidth / 2, pageHeight - 15, { align: 'center' });
 
-  const filename = `${partyRole}_Releve_${data.entityName.replace(/\s+/g, '_')}.pdf`;
+  const filename = `${partyRole}_Releve_${safeEntityName.replace(/\s+/g, '_')}.pdf`;
   doc.save(filename);
   return { doc, filename };
 };
@@ -655,16 +684,16 @@ export const generateGlobalCustomerReportPDF = (data: GlobalReportData, language
   doc.setFontSize(22);
   doc.setFont('helvetica', 'bold');
   doc.setTextColor(220, 38, 38);
-  doc.text(`${data.totalDebt.toFixed(2)} DH`, pageWidth - margin - 5, currentY + 16, { align: 'right' });
+  doc.text(`${Number(data.totalDebt || 0).toFixed(2)} DH`, pageWidth - margin - 5, currentY + 16, { align: 'right' });
   
   currentY += 35;
 
   // Table
   const tableHeaders = isAr ? [[t.debt, t.phone, t.customerName]] : [[t.customerName, t.phone, t.debt]];
-  const tableRows = data.customers.map(c => [
-    isAr ? `${c.debt.toFixed(2)} DH` : c.name,
+  const tableRows = (data.customers || []).map(c => [
+    isAr ? `${Number(c.debt || 0).toFixed(2)} DH` : String(c.name || ''),
     c.phone || '-',
-    isAr ? c.name : `${c.debt.toFixed(2)} DH`
+    isAr ? String(c.name || '') : `${Number(c.debt || 0).toFixed(2)} DH`
   ]);
 
   autoTable(doc, {
@@ -741,7 +770,7 @@ export const generateHistoryReportPDF = (data: HistoryReportData, language: stri
     doc.setFontSize(12);
     doc.setFont('helvetica', 'bold');
     doc.setTextColor(30, 41, 59);
-    doc.text(`${data.totalAmount.toFixed(2)} DH`, isAr ? 19 : pageWidth - 19, currentY + 10, { align: isAr ? 'left' : 'right' });
+    doc.text(`${Number(data.totalAmount || 0).toFixed(2)} DH`, isAr ? 19 : pageWidth - 19, currentY + 10, { align: isAr ? 'left' : 'right' });
     currentY += 25;
   }
 
@@ -753,11 +782,15 @@ export const generateHistoryReportPDF = (data: HistoryReportData, language: stri
       isAr ? 'الوصف' : 'DESCRIPTION',
       isAr ? 'التاريخ' : 'DATE',
     ]],
-    body: data.items.map(item => [
-      `${item.amount.toFixed(2)} DH`,
-      item.description,
-      new Date(item.date).toLocaleString(isAr ? 'ar-EG' : 'en-US')
-    ]),
+    body: (data.items || []).map(item => {
+      const d = item.date ? new Date(item.date) : null;
+      const dStr = d && !Number.isNaN(d.getTime()) ? d.toLocaleString(isAr ? 'ar-EG' : 'en-US') : '-';
+      return [
+        `${Number(item.amount || 0).toFixed(2)} DH`,
+        String(item.description || ''),
+        dStr
+      ];
+    }),
     styles: {
       font: 'helvetica',
       fontSize: 9,
@@ -846,10 +879,13 @@ export const generateTransactionReceiptPDF = (data: TransactionReceiptData, lang
   doc.text(`Tél: ${shop.phone}`, shopX, 11, { align: 'right' });
   
   // Document Title
-  const isReturn = data.description.toLowerCase().includes('retour');
-  let title = data.type === 'PAYMENT' ? (isReturn ? 'BON DE RETOUR' : 'REÇU DE PAIEMENT') : 'BON DE DÉBIT';
+  const safeDesc = String(data.description || '');
+  const upperType = String(data.type || '').toUpperCase();
+  const isReturn = upperType === 'RETURN' || upperType === 'DEBT_REDUCTION' || safeDesc.toLowerCase().includes('retour');
+  const isCredit = upperType === 'PAYMENT' || upperType === 'DEBT_REDUCTION' || upperType === 'RETURN';
+  let title = isCredit ? (isReturn ? 'BON DE RETOUR' : 'REÇU DE PAIEMENT') : 'BON DE DÉBIT';
   if (isAr) {
-     title = data.type === 'PAYMENT' ? (isReturn ? 'وصل إرجاع' : 'وصل أداء') : 'وصل دين';
+     title = isCredit ? (isReturn ? 'وصل إرجاع' : 'وصل أداء') : 'وصل دين';
   }
 
   let currentY = 35;
@@ -876,7 +912,8 @@ export const generateTransactionReceiptPDF = (data: TransactionReceiptData, lang
   doc.setTextColor(71, 85, 105);
   doc.text(refText, margin, currentY);
   
-  const dateStr = new Date(data.date).toLocaleString(isAr ? 'ar-EG' : 'fr-FR');
+  const parsedRecDate = data.date ? new Date(data.date) : new Date();
+  const dateStr = (Number.isNaN(parsedRecDate.getTime()) ? new Date() : parsedRecDate).toLocaleString(isAr ? 'ar-EG' : 'fr-FR');
   doc.setFont('helvetica', 'normal');
   doc.text(`${isAr ? 'التاريخ' : 'Date'}: ${dateStr}`, pageWidth - margin, currentY, { align: 'right' });
 
@@ -891,7 +928,7 @@ export const generateTransactionReceiptPDF = (data: TransactionReceiptData, lang
   doc.setTextColor(148, 163, 184);
   if (isAr) {
     const custLabelImg = renderTextToImg('العميل:', { size: 7, color: '#94a3b8' });
-    doc.addImage(custLabelImg, 'PNG', pageWidth - margin - 15, currentY + 3, 6, 2.5);
+    if (custLabelImg) doc.addImage(custLabelImg, 'PNG', pageWidth - margin - 15, currentY + 3, 6, 2.5);
   } else {
     doc.text('CLIENT:', margin + 4, currentY + 5);
   }
@@ -899,13 +936,18 @@ export const generateTransactionReceiptPDF = (data: TransactionReceiptData, lang
   doc.setFontSize(10);
   doc.setTextColor(30, 41, 59);
   doc.setFont('helvetica', 'bold');
-  if (isAr || containsArabic(data.customerName)) {
-    const custNameImg = renderTextToImg(data.customerName, { size: 10, bold: true, color: '#1e293b' });
-    const props = (doc as any).getImageProperties(custNameImg);
-    const w = Math.min(70, props.width * 4 / props.height);
-    doc.addImage(custNameImg, 'PNG', isAr ? pageWidth - margin - 4 - w : margin + 4, currentY + 7, w, 4);
+  const safeCustName = String(data.customerName || 'Client');
+  if (isAr || containsArabic(safeCustName)) {
+    const custNameImg = renderTextToImg(safeCustName, { size: 10, bold: true, color: '#1e293b' });
+    if (custNameImg) {
+      const props = (doc as any).getImageProperties(custNameImg);
+      if (props?.height) {
+        const w = Math.min(70, (props.width * 4) / props.height);
+        doc.addImage(custNameImg, 'PNG', isAr ? pageWidth - margin - 4 - w : margin + 4, currentY + 7, w, 4);
+      }
+    }
   } else {
-    doc.text(data.customerName, margin + 4, currentY + 11);
+    doc.text(safeCustName, margin + 4, currentY + 11);
   }
 
   currentY += 24;
@@ -965,10 +1007,10 @@ export const generateTransactionReceiptPDF = (data: TransactionReceiptData, lang
   
   doc.setFontSize(12);
   doc.setFont('helvetica', 'bold');
-  if (data.type === 'PAYMENT') doc.setTextColor(22, 163, 74);
+  if (isCredit) doc.setTextColor(22, 163, 74);
   else doc.setTextColor(220, 38, 38);
   
-  doc.text(`${data.amount.toFixed(2)} DH`, boxX + boxW - 4, currentY + 12, { align: 'right' });
+  doc.text(`${amountNum.toFixed(2)} DH`, boxX + boxW - 4, currentY + 12, { align: 'right' });
 
   // Add Cachet & Signature section
   currentY += 28;
@@ -1075,7 +1117,19 @@ export const generateDamagesReportPDF = (data: any[], totalValue: number, langua
   
   doc.setFontSize(22);
   doc.setTextColor(51, 65, 85);
-  doc.text(t.damagesTitle, pageWidth / 2, 20, { align: 'center' });
+  if (isAr || containsArabic(String(t.damagesTitle || ''))) {
+    const dtImg = renderTextToImg(String(t.damagesTitle || 'Damages Report'), { size: 18, bold: true, color: '#334155' });
+    if (dtImg) {
+      const p = (doc as any).getImageProperties(dtImg);
+      if (p?.height) {
+        const h = 10;
+        const w = Math.min(120, (p.width * h) / p.height);
+        doc.addImage(dtImg, 'PNG', pageWidth / 2 - w / 2, 12, w, h);
+      }
+    }
+  } else {
+    doc.text(t.damagesTitle, pageWidth / 2, 20, { align: 'center' });
+  }
 
   doc.setFontSize(12);
   doc.setTextColor(100, 116, 139);
@@ -1096,8 +1150,9 @@ export const generateDamagesReportPDF = (data: any[], totalValue: number, langua
     const qty = Number(d.quantity ?? d.qty ?? 0);
     const cost = Number(d.costPrice ?? d.cost_price ?? 0);
     const dt = d.timestamp || d.date;
+    const parsedDt = dt ? new Date(dt) : null;
     return [
-      dt ? new Date(dt).toLocaleDateString() : '-',
+      parsedDt && !Number.isNaN(parsedDt.getTime()) ? parsedDt.toLocaleDateString() : '-',
       d.productName || d.product_name || '',
       String(qty),
       `${cost.toFixed(2)} DH`,
@@ -1136,7 +1191,7 @@ export const generateDamagesReportPDF = (data: any[], totalValue: number, langua
   
   doc.setFontSize(18);
   doc.setFont('helvetica', 'bold');
-  doc.text(`${totalValue.toFixed(2)} DH`, boxX + boxW / 2, finalY + 18, { align: 'center' });
+  doc.text(`${Number(totalValue || 0).toFixed(2)} DH`, boxX + boxW / 2, finalY + 18, { align: 'center' });
 
   doc.save(`Damaged_Goods_Report_${Date.now()}.pdf`);
 };
@@ -1431,13 +1486,20 @@ export const generatePeriodArchiveReportPDF = (data: {
       theme: 'striped',
       headStyles: { fillColor: [5, 150, 105], fontSize: 8.5 },
       styles: { fontSize: 8.5, cellPadding: 2.5 },
-      columnStyles: {
-        1: { halign: 'center' },
-        2: { halign: 'right', fontStyle: 'bold' },
-        3: { halign: 'right', fontStyle: 'bold' },
-        4: { halign: 'right' },
-        5: { halign: 'right' }
-      },
+      columnStyles: canSeeProfits
+        ? {
+            1: { halign: 'center' },
+            2: { halign: 'right', fontStyle: 'bold' },
+            3: { halign: 'right', fontStyle: 'bold' },
+            4: { halign: 'right' },
+            5: { halign: 'right' }
+          }
+        : {
+            1: { halign: 'center' },
+            2: { halign: 'right', fontStyle: 'bold' },
+            3: { halign: 'right' },
+            4: { halign: 'right' }
+          },
       didParseCell: (cellData: any) => prepareArabicCell(cellData),
       didDrawCell: (cellData: any) => drawArabicCell(doc, cellData)
     });

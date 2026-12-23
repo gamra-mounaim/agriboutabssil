@@ -685,7 +685,7 @@ export default function FinancialArchiveView({
                               {isAr ? 'الربح الصافي' : 'Bénéfice Net'}
                             </span>
                             <span className="text-[9px] font-black font-mono px-1.5 py-0.5 rounded-md bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
-                              {report.profitMargin.toFixed(1)}%
+                              {Number(report.profitMargin || 0).toFixed(1)}%
                             </span>
                           </div>
                           <div dir="ltr" className="text-lg font-black text-emerald-600 dark:text-emerald-400 font-mono tracking-tight">
@@ -856,7 +856,7 @@ export default function FinancialArchiveView({
                     <div className={cn('text-base sm:text-lg font-black font-mono', isLive ? 'text-white' : 'text-text-main')}>
                       {report.transactionsCount}
                       {canSeeProfits && (
-                        <span className="text-xs text-emerald-400 ml-2">({report.profitMargin.toFixed(1)}%)</span>
+                        <span className="text-xs text-emerald-400 ml-2">({Number(report.profitMargin || 0).toFixed(1)}%)</span>
                       )}
                     </div>
                   </div>
@@ -1049,7 +1049,7 @@ export default function FinancialArchiveView({
                         {formatNumber(selectedReport.netProfit)} <span className="text-xs opacity-75">{cur}</span>
                       </div>
                       <div className="text-[10px] font-black text-emerald-700 dark:text-emerald-300 mt-1">
-                        {isAr ? `هامش الربح: ${selectedReport.profitMargin.toFixed(1)}%` : `Marge nette : ${selectedReport.profitMargin.toFixed(1)}%`}
+                        {isAr ? `هامش الربح: ${Number(selectedReport.profitMargin || 0).toFixed(1)}%` : `Marge nette : ${Number(selectedReport.profitMargin || 0).toFixed(1)}%`}
                       </div>
                     </div>
                   )}

@@ -122,7 +122,7 @@ export default function StaffManagement({
         setMessage({ text: language === 'ar' ? "تم تسجيل الموظف بنجاح." : language === 'fr' ? "Employé enregistré avec succès." : "Staff member registered successfully.", type: 'success' });
         setNewUsername('');
         setNewPassword('');
-        setNewPerms({ stock: true, customers: false, history: false, profits: false, viewCostPrice: false, editStock: false, supplierDebt: false, financials: false, financialsSales: false, financialsDebts: false, financialsProfits: false, financialsInventory: false, viewSupplierDebtAmount: false, financialsRestricted: false, financialsPaymentMethods: false, financialsTopProducts: false, financialsTopDebtors: false });
+        setNewPerms({ stock: true, customers: false, history: false, profits: false, viewCostPrice: false, editStock: false, supplierDebt: false, financials: false, financialsSales: false, financialsDebts: false, financialsProfits: false, financialsInventory: false, viewSupplierDebtAmount: false, financialsRestricted: false, financialsPaymentMethods: false, financialsTopProducts: false, financialsTopDebtors: false, manageInvoices: false, cancelInvoices: false });
         onRefresh();
       } else {
         setMessage({ text: result.message || "Registration failed", type: 'error' });
@@ -328,7 +328,9 @@ export default function StaffManagement({
                     financialsRestricted: true,
                     financialsPaymentMethods: true,
                     financialsTopProducts: true,
-                    financialsTopDebtors: true
+                    financialsTopDebtors: true,
+                    manageInvoices: true,
+                    cancelInvoices: true
                   });
                 } else if (role === 'staff') {
                   setNewPerms({
@@ -348,7 +350,9 @@ export default function StaffManagement({
                     financialsRestricted: false,
                     financialsPaymentMethods: false,
                     financialsTopProducts: false,
-                    financialsTopDebtors: false
+                    financialsTopDebtors: false,
+                    manageInvoices: false,
+                    cancelInvoices: false
                   });
                 }
               }}
@@ -449,7 +453,7 @@ export default function StaffManagement({
         </form>
       </div>
 
-      <div className="section-container bg-card border border-border-subtle rounded-xl overflow-hidden shadow-sm">
+      <div className="section-container bg-card border border-border-subtle rounded-xl overflow-x-auto shadow-sm">
         <table className="w-full text-left">
           <thead>
             <tr className="bg-bg-base/70 dark:bg-slate-800/60 border-b border-border-subtle">
@@ -587,10 +591,10 @@ export default function StaffManagement({
           <h4 className="font-bold text-xs uppercase tracking-widest mb-1">{language === 'ar' ? "بروتوكول الوصول" : language === 'fr' ? "PROTOCOLE D'ACCÈS" : "ACCESS PROTOCOL"}</h4>
           <p className="text-[11px] text-text-secondary leading-relaxed font-medium">
             {language === 'ar' 
-              ? "يتم تأمين كافة العمليات عبر تشفير Google Auth. يمكن للمسؤولين فقط تعديل الرتب أو الوصول لبيانات النظام الحساسة. يتم تسجيل كل تعديل في سجلات النظام."
+              ? "يتم تأمين كافة العمليات عبر تشفير JWT وجلسات محمية. يمكن للمسؤولين فقط تعديل الرتب أو الوصول لبيانات النظام الحساسة. يتم تسجيل كل تعديل في سجلات النظام."
               : language === 'fr'
-              ? "La sécurité du système est assurée via Google Authentication. Seuls les administrateurs peuvent modifier les rôles ou accéder à l'infrastructure sensible. Toutes les transitions de rôle sont enregistrées."
-              : "System security is enforced via Google Authentication. Only administrators can modify roles or access sensitive infrastructure. All role transitions are cryptographically logged."
+              ? "La sécurité du système est assurée via des jetons JWT signés et des sessions contrôlées. Seuls les administrateurs peuvent modifier les rôles ou accéder à l'infrastructure sensible. Toutes les transitions de rôle sont enregistrées."
+              : "System security is enforced via signed JWT sessions. Only administrators can modify roles or access sensitive infrastructure. All role transitions are logged."
             }
           </p>
         </div>

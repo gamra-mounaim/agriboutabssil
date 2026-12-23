@@ -28,7 +28,7 @@ export default function CustomerList() {
   const canViewProfits = isGamraAdmin || profile?.role === 'admin' || profile?.role === 'manager' || profile?.permissions?.profits === true || user?.permissions?.profits === true;
 
   useEffect(() => {
-    onRefresh();
+    if (customers.length === 0) onRefresh();
   }, []);
 
   const t = translations[language];
@@ -1952,6 +1952,9 @@ export default function CustomerList() {
                                                 discount: discountVal,
                                                 subtotal: subtotalVal,
                                                 paymentMethod: sale?.paymentMethod || (item as any).payment_method || (item as any).paymentMethod,
+                                                cashAmount: sale?.cashAmount ?? (item as any).cashAmount ?? (item as any).cash_amount,
+                                                checkAmount: sale?.checkAmount ?? (item as any).checkAmount ?? (item as any).check_amount,
+                                                debtAmount: sale?.debtAmount ?? (item as any).debtAmount ?? (item as any).debt_amount,
                                                 staffId: sale?.staffId || (item as any).staffId || (item as any).staff_id,
                                                 staffName: staffName,
                                                 checkNumber: sale?.checkNumber || (item as any).check_number,

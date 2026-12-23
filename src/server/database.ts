@@ -12,17 +12,31 @@ if (!process.env.DATABASE_URL) {
   console.log("DATABASE_URL found. Length:", process.env.DATABASE_URL.length);
 }
 
-const isLocalDb =
-  !process.env.DATABASE_URL ||
-  /localhost|127\.0\.0\.1/i.test(process.env.DATABASE_URL);
+const isLocalDb = (() => {
+  const urlStr = process.env.DATABASE_URL?.trim();
+  if (!urlStr) return true;
+  try {
+    const parsed = new URL(urlStr);
+    return parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '::1';
+  } catch {
+    return /^postgres(ql)?:\/\/[^/]*@(localhost|127\.0\.0\.1)(:|\/|$)/i.test(urlStr);
+  }
+})();
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
+  max: Number(process.env.PG_POOL_MAX) || 10,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 10000,
   ssl: isLocalDb
     ? false
     : {
         rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== 'false',
       },
+});
+
+pool.on('error', (err) => {
+  console.error('Unexpected PostgreSQL pool error (idle client):', err);
 });
 
 const txStorage = new AsyncLocalStorage<PoolClient>();
@@ -35,8 +49,8 @@ function convertQuery(sql: string) {
     const maxIndex = Math.max(...existingParams.map(p => parseInt(p.slice(1), 10)));
     i = maxIndex + 1;
   }
-  // Safer replace: ignores ? inside single quotes
-  return sql.replace(/('[^']*')|\?/g, (match, quoted) => {
+  // Safer replace: ignores ? inside single quotes (handles SQL escaped quotes '')
+  return sql.replace(/('(?:[^']|'')*')|\?/g, (match, quoted) => {
     if (quoted) return quoted;
     return `$${i++}`;
   });
@@ -432,56 +446,26 @@ export async function initDb() {
     await db.prepare('ALTER TABLE stock_movements ALTER COLUMN quantity TYPE REAL').run();
   } catch (e) {}
 
-  try {
-    await db.prepare('ALTER TABLE stock_movements ADD COLUMN cost_price REAL DEFAULT 0').run();
-  } catch (e) {}
-
-  try {
-    await db.prepare('ALTER TABLE sale_items ADD COLUMN cost_price REAL').run();
-  } catch (e) {}
-
-  try {
-    await db.prepare("ALTER TABLE sales ADD COLUMN check_status TEXT DEFAULT 'PENDING'").run();
-    await db.prepare('ALTER TABLE sales ADD COLUMN check_due_date TIMESTAMP').run();
-    await db.prepare('ALTER TABLE sales ADD COLUMN check_amount REAL').run();
-  } catch (e) {}
-
-  try {
-    await db.prepare("ALTER TABLE payments ADD COLUMN check_status TEXT DEFAULT 'PENDING'").run();
-  } catch (e) {}
-
-  try {
-    await db.prepare("ALTER TABLE supplier_history ADD COLUMN check_status TEXT DEFAULT 'PENDING'").run();
-  } catch (e) {}
-
-  try {
-    await db.prepare("ALTER TABLE customer_history ADD COLUMN check_status TEXT DEFAULT 'PENDING'").run();
-  } catch (e) {}
-
-  // Mixed payment columns
-  try {
-    await db.prepare("ALTER TABLE sales ADD COLUMN cash_amount NUMERIC(14, 2) DEFAULT 0").run();
-    await db.prepare("ALTER TABLE sales ADD COLUMN debt_amount NUMERIC(14, 2) DEFAULT 0").run();
-  } catch (e) {}
-
-  // Auto backup setting persistence
-  try {
-    await db.prepare("ALTER TABLE settings ADD COLUMN auto_backup BOOLEAN DEFAULT TRUE").run();
-  } catch (e) {}
-
-  // Atomic invoice number sequence (eliminates duplicate invoice numbers under concurrency)
-  try {
-    await db.exec(`
-      CREATE SEQUENCE IF NOT EXISTS sales_invoice_number_seq;
-      SELECT setval(
-        'sales_invoice_number_seq',
-        GREATEST(COALESCE((SELECT MAX(invoice_number) FROM sales), 0), 1),
-        COALESCE((SELECT MAX(invoice_number) FROM sales), 0) > 0
-      );
-    `);
-  } catch (e) {
-    console.warn("Invoice sequence init notice:", e);
+  for (const ddl of [
+    "ALTER TABLE stock_movements ADD COLUMN IF NOT EXISTS cost_price REAL DEFAULT 0",
+    "ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS cost_price REAL",
+    "ALTER TABLE sales ADD COLUMN IF NOT EXISTS check_status TEXT DEFAULT 'PENDING'",
+    "ALTER TABLE sales ADD COLUMN IF NOT EXISTS check_due_date TIMESTAMP",
+    "ALTER TABLE sales ADD COLUMN IF NOT EXISTS check_amount REAL",
+    "ALTER TABLE payments ADD COLUMN IF NOT EXISTS check_status TEXT DEFAULT 'PENDING'",
+    "ALTER TABLE supplier_history ADD COLUMN IF NOT EXISTS check_status TEXT DEFAULT 'PENDING'",
+    "ALTER TABLE customer_history ADD COLUMN IF NOT EXISTS check_status TEXT DEFAULT 'PENDING'",
+    "ALTER TABLE sales ADD COLUMN IF NOT EXISTS cash_amount NUMERIC(14, 2) DEFAULT 0",
+    "ALTER TABLE sales ADD COLUMN IF NOT EXISTS debt_amount NUMERIC(14, 2) DEFAULT 0",
+    "ALTER TABLE settings ADD COLUMN IF NOT EXISTS auto_backup BOOLEAN DEFAULT TRUE",
+  ]) {
+    try {
+      await db.prepare(ddl).run();
+    } catch (e) {}
   }
+
+  // Atomic sequences sync (sales_invoice_number_seq & sale_items_id_seq)
+  await resyncSequences();
 
   // One-time safe upgrade from 32-bit REAL to exact NUMERIC(14, 2) / NUMERIC(12, 3)
   try {
@@ -569,7 +553,7 @@ export async function initDb() {
     for (const cust of customersWithUnloggedDebt) {
       await db.prepare(`
         INSERT INTO customer_history (id, customer_id, type, amount, description, date)
-        VALUES ($1, $2, 'DEBT', $3, 'Solde initial / Dette d\'ouverture', $4)
+        VALUES ($1, $2, 'DEBT', $3, 'Solde initial / Dette d''ouverture', $4)
       `).run('init_' + cust.id, cust.id, cust.debt, cust.created_at || new Date());
     }
   } catch (e) {
@@ -796,8 +780,7 @@ export async function initDb() {
     `).run('main', 'Mon Magasin', 'Adresse du Magasin', '06XXXXXXXX');
   }
 
-  // Bootstrap admin definitively
-  const adminHash = process.env.DEFAULT_ADMIN_HASH || '87a6e581ddbffa6c0760a83a4359078a3f885f6b4124738a364c9bb93393048f';
+  // Bootstrap admin only when absent (never reset existing passwords)
   const admin = await db.prepare('SELECT id FROM users WHERE username = $1').get('gamra');
   
   const adminPerms = JSON.stringify({ 
@@ -814,10 +797,25 @@ export async function initDb() {
     financialsInventory: true,
     viewSupplierDebtAmount: true,
     viewCostPrice: true,
-    financialsRestricted: true
+    financialsRestricted: true,
+    manageInvoices: true,
+    cancelInvoices: true,
+    damages: true,
+    deleteProducts: true
   });
 
   if (!admin) {
+    let adminHash = process.env.DEFAULT_ADMIN_HASH?.trim();
+    if (!adminHash) {
+      const crypto = await import('node:crypto');
+      const bootstrapPass = process.env.DEFAULT_ADMIN_PASSWORD?.trim() || crypto.randomBytes(12).toString('base64url');
+      const salt = crypto.randomBytes(16).toString('hex');
+      const derived = crypto.scryptSync(bootstrapPass, salt, 64).toString('hex');
+      adminHash = `scrypt$${salt}$${derived}`;
+      if (!process.env.DEFAULT_ADMIN_PASSWORD) {
+        console.warn(`SECURITY NOTICE: Fresh database admin 'gamra' initialized with random password: ${bootstrapPass} — please change it immediately after login or set DEFAULT_ADMIN_HASH.`);
+      }
+    }
     await db.prepare(`
       INSERT INTO users (id, username, password, role, email, permissions) 
       VALUES ($1, $2, $3, $4, $5, $6)
@@ -833,6 +831,32 @@ export async function initDb() {
   }
 
   // await seedData(); // Disabled to ensure database starts completely empty for production
+}
+
+export async function resyncSequences() {
+  try {
+    await db.exec(`
+      CREATE SEQUENCE IF NOT EXISTS sales_invoice_number_seq;
+      SELECT setval(
+        'sales_invoice_number_seq',
+        GREATEST(COALESCE((SELECT MAX(invoice_number) FROM sales), 0), 1),
+        COALESCE((SELECT MAX(invoice_number) FROM sales), 0) > 0
+      );
+    `);
+  } catch (e) {
+    console.warn("Invoice sequence resync notice:", e);
+  }
+  try {
+    await db.exec(`
+      SELECT setval(
+        pg_get_serial_sequence('sale_items', 'id'),
+        GREATEST(COALESCE((SELECT MAX(id) FROM sale_items), 0), 1),
+        COALESCE((SELECT MAX(id) FROM sale_items), 0) > 0
+      );
+    `);
+  } catch (e) {
+    console.warn("sale_items sequence resync notice:", e);
+  }
 }
 
 async function seedData() {

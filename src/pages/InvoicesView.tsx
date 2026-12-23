@@ -138,7 +138,7 @@ export default function InvoicesView({ permissions, currentUserRole }: { permiss
         type: 'success'
       });
       setViewingSale(null);
-      await Promise.all([fetchData(), fetchSalesPage(salesPage, searchQuery)]);
+      await Promise.all([fetchData(), fetchSalesPage(salesPage, searchQuery, getServerFilterParams())]);
     } catch (err: any) {
       setToast({
         text: isAr ? `فشل إلغاء الفاتورة: ${err.message}` : `Échec de l'annulation: ${err.message}`,
@@ -317,10 +317,17 @@ export default function InvoicesView({ permissions, currentUserRole }: { permiss
     setIsSubmitting(true);
     try {
       await api.updateSaleDiscount(editingSale.id, newDiscount, currentUser?.id || '');
-      await Promise.all([fetchData(), fetchSalesPage(salesPage, searchQuery)]);
+      await Promise.all([fetchData(), fetchSalesPage(salesPage, searchQuery, getServerFilterParams())]);
       setEditingSale(null);
+      setToast({
+        text: isAr ? 'تم تحديث الخصم بنجاح' : 'Remise mise à jour avec succès',
+        type: 'success'
+      });
     } catch (error: any) {
-      alert(error.message || 'Error updating discount');
+      setToast({
+        text: error?.message || (isAr ? 'خطأ أثناء تحديث الخصم' : 'Erreur lors de la mise à jour de la remise'),
+        type: 'error'
+      });
     } finally {
       setIsSubmitting(false);
     }
@@ -628,6 +635,7 @@ export default function InvoicesView({ permissions, currentUserRole }: { permiss
               { id: 'debt', label: isAr ? 'كريدي' : 'Dette' },
               { id: 'check', label: isAr ? 'شيك' : 'Chèque' },
               { id: 'card', label: isAr ? 'بطاقة' : 'Carte' },
+              { id: 'mixte', label: isAr ? 'مختلط' : 'Mixte' },
             ].map(tab => (
               <button
                 key={tab.id}
@@ -673,7 +681,7 @@ export default function InvoicesView({ permissions, currentUserRole }: { permiss
               </span>
             )}
             <span className="text-xs text-text-secondary font-medium">
-              {isAr ? `إجمالي الصفحة: ` : `Total affiché: `}
+              {isAr ? `إجمالي النتائج: ` : `Total filtré: `}
               <span className="font-mono font-black text-text-main">{formatNumber(kpis.totalInvoiced)} DH</span>
             </span>
           </div>
@@ -884,14 +892,14 @@ export default function InvoicesView({ permissions, currentUserRole }: { permiss
             <div className="flex items-center gap-2">
               <button 
                 disabled={salesPage === 1}
-                onClick={() => fetchSalesPage(salesPage - 1, searchQuery)}
+                onClick={() => fetchSalesPage(salesPage - 1, searchQuery, getServerFilterParams())}
                 className="px-4 py-2 bg-card border border-border-subtle rounded-xl text-xs font-bold hover:bg-bg-base disabled:opacity-50 transition-all cursor-pointer shadow-2xs active:scale-95"
               >
                 {isAr ? 'السابق' : 'Précédent'}
               </button>
               <button 
                 disabled={salesPage >= Math.ceil(salesTotal / 50)}
-                onClick={() => fetchSalesPage(salesPage + 1, searchQuery)}
+                onClick={() => fetchSalesPage(salesPage + 1, searchQuery, getServerFilterParams())}
                 className="px-4 py-2 bg-card border border-border-subtle rounded-xl text-xs font-bold hover:bg-bg-base disabled:opacity-50 transition-all cursor-pointer shadow-2xs active:scale-95"
               >
                 {isAr ? 'التالي' : 'Suivant'}
@@ -990,7 +998,7 @@ export default function InvoicesView({ permissions, currentUserRole }: { permiss
                   </thead>
                   <tbody className="divide-y divide-border-subtle font-semibold">
                     {(viewingSale.items || []).map((item, idx) => (
-                      <tr key={idx} className="hover:bg-card/50">
+                      <tr key={item.productId ? `${item.productId}-${idx}` : idx} className="hover:bg-card/50">
                         <td className="p-3 text-text-main font-bold">{item.name}</td>
                         <td className="p-3 text-center font-mono">
                           <span className="px-2 py-0.5 rounded-md bg-accent/10 text-accent font-black text-[11px]">

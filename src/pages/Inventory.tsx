@@ -276,9 +276,6 @@ export default function Inventory({ permissions, initialTarget, onClearTarget }:
       if (products.length === 0) return; // Wait until products are loaded
 
       setHighlightedProductId(initialTarget.productId);
-      const timer = setTimeout(() => {
-        setHighlightedProductId(null);
-      }, 6000);
 
       const prod = products.find(p => p.id === initialTarget.productId);
       if (prod) {
@@ -293,11 +290,16 @@ export default function Inventory({ permissions, initialTarget, onClearTarget }:
         }
       }
       onClearTarget?.();
-      return () => clearTimeout(timer);
     } else {
       onClearTarget?.();
     }
   }, [initialTarget, products, permissions.editStock]);
+
+  useEffect(() => {
+    if (!highlightedProductId) return;
+    const timer = setTimeout(() => setHighlightedProductId(null), 6000);
+    return () => clearTimeout(timer);
+  }, [highlightedProductId]);
 
   // ============================================================================
   // Handlers

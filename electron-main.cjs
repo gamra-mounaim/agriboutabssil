@@ -12,7 +12,7 @@ function createWindow() {
       sandbox: true,
       webSecurity: true,
     },
-    icon: path.join(__dirname, 'public/favicon.ico')
+    icon: path.join(__dirname, 'public/logo.png')
   });
 
   // Restrict external navigation and popups to safe origins
@@ -27,8 +27,14 @@ function createWindow() {
   });
 
   win.webContents.on('will-navigate', (event, url) => {
-    const allowedOrigin = isDev ? 'http://localhost:3000' : 'file://';
-    if (!url.startsWith(allowedOrigin)) {
+    try {
+      const parsed = new URL(url);
+      if (isDev) {
+        if (parsed.origin !== 'http://localhost:3000') event.preventDefault();
+      } else if (parsed.protocol !== 'file:') {
+        event.preventDefault();
+      }
+    } catch {
       event.preventDefault();
     }
   });

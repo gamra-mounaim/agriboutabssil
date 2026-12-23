@@ -108,11 +108,13 @@ export default function SettingsManagement({
         seasonalEffects,
         seasonalInvoiceGreeting
       });
-      localStorage.setItem('seasonal_theme_cache', JSON.stringify({
-        seasonalTheme,
-        seasonalEffects,
-        seasonalInvoiceGreeting
-      }));
+      try {
+        localStorage.setItem('seasonal_theme_cache', JSON.stringify({
+          seasonalTheme,
+          seasonalEffects,
+          seasonalInvoiceGreeting
+        }));
+      } catch {}
       setMessage({
         text: language === 'ar'
           ? 'تم حفظ وتطبيق المظهر لجميع الأجهزة بنجاح'
@@ -707,7 +709,12 @@ export default function SettingsManagement({
                 {latestBackup && (
                   <div className="text-[10px] text-accent font-black uppercase tracking-widest mt-2 flex items-center gap-2">
                     <div className="w-1.5 h-1.5 bg-accent rounded-full animate-pulse" />
-                    {language === 'ar' ? "آخر نسخة احتياطية:" : "LAST BACKUP:"} {new Date(latestBackup.created_at).toLocaleString('fr-FR', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}
+                    {language === 'ar' ? "آخر نسخة احتياطية:" : "LAST BACKUP:"} {(() => {
+                      const d = latestBackup.created_at ? new Date(latestBackup.created_at) : null;
+                      return d && !Number.isNaN(d.getTime())
+                        ? d.toLocaleString('fr-FR', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+                        : '—';
+                    })()}
                   </div>
                 )}
               </div>

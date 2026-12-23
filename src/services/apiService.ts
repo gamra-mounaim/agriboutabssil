@@ -1,5 +1,3 @@
-import { useAuthStore } from '../store/useStore';
-
 const API_URL = '/api';
 
 const handleResponse = async (response: Response) => {

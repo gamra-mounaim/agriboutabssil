@@ -132,9 +132,11 @@ export default function CheckListView() {
   };
 
   const copyToClipboard = (text: string, id: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 2000);
+    if (!navigator.clipboard?.writeText) return;
+    navigator.clipboard.writeText(text).then(() => {
+      setCopiedId(id);
+      setTimeout(() => setCopiedId(null), 2000);
+    }).catch(() => {});
   };
 
   const checksDueSoon = useMemo(() => {
@@ -163,8 +165,8 @@ export default function CheckListView() {
   };
 
   const urgentTotal = useMemo(() => {
-    return checksDueSoon.reduce((acc, c) => acc + Number(c.total || 0), 0);
-  }, [checksDueSoon]);
+    return checksDueSoon.reduce((acc, c) => acc + signedAmount(c), 0);
+  }, [checksDueSoon, checkTypeFilter]);
 
   const filteredChecks = useMemo(() => {
     const today = new Date();
@@ -559,7 +561,8 @@ export default function CheckListView() {
                   const ownerName = check.checkOwner?.includes("|") ? check.checkOwner.split("|")[1].trim() : check.checkOwner || "-";
                   const bankStyle = getBankBadgeStyle(bankName);
                   const isCustomer = check.partyRole === "customer";
-                  const status = (check as any).checkStatus || "PENDING";
+                  const status = String((check as any).checkStatus || "PENDING").toUpperCase();
+                  const isStatusBounced = status === "REJECTED" || status === "BOUNCED";
 
                   return (
                     <tr
@@ -677,16 +680,22 @@ export default function CheckListView() {
                         ) : (
                           <div
                             onClick={() => {
+                              if (status !== "PENDING" && status !== "EN_ATTENTE") return;
                               setEditingAmountId(check.id);
                               setTempAmount(String(check.total));
                             }}
                             className={cn(
-                              "inline-block px-3 py-1 rounded-xl text-xs font-black whitespace-nowrap cursor-pointer hover:opacity-85 transition-opacity font-mono border",
+                              "inline-block px-3 py-1 rounded-xl text-xs font-black whitespace-nowrap transition-opacity font-mono border",
+                              (status === "PENDING" || status === "EN_ATTENTE") ? "cursor-pointer hover:opacity-85" : "cursor-default opacity-80",
                               isCustomer
                                 ? "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:border-emerald-800"
                                 : "bg-red-50 text-red-700 border-red-200 dark:bg-red-950/40 dark:border-red-800"
                             )}
-                            title={language === "ar" ? "انقر لتعديل المبلغ" : "Cliquer pour modifier le montant"}
+                            title={
+                              (status === "PENDING" || status === "EN_ATTENTE")
+                                ? (language === "ar" ? "انقر لتعديل المبلغ" : "Cliquer pour modifier le montant")
+                                : (language === "ar" ? "لا يمكن تعديل شيك تمت تسويته" : "Chèque déjà traité")
+                            }
                           >
                             {isCustomer ? "+" : "-"}
                             {formatNumber(check.total)} {t.currency}
@@ -700,14 +709,26 @@ export default function CheckListView() {
                           <input
                             type="date"
                             autoFocus
-                            onBlur={() => setEditingDateId(null)}
-                            disabled={updatingId === check.id}
-                            className="bg-card border-2 border-accent rounded-lg px-2 py-1 outline-none text-xs font-bold text-text-main text-center"
-                            value={(check as any).checkDueDate ? String((check as any).checkDueDate).split("T")[0] : ""}
-                            onChange={(e) => {
-                              handleDateChange(check.type, check.id, e.target.value);
+                            onBlur={(e) => {
+                              const nextVal = e.target.value;
+                              const prevVal = (check as any).checkDueDate ? String((check as any).checkDueDate).split("T")[0] : "";
+                              if (nextVal && nextVal !== prevVal) {
+                                handleDateChange(check.type, check.id, nextVal);
+                              }
                               setEditingDateId(null);
                             }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                const nextVal = (e.target as HTMLInputElement).value;
+                                if (nextVal) handleDateChange(check.type, check.id, nextVal);
+                                setEditingDateId(null);
+                              } else if (e.key === "Escape") {
+                                setEditingDateId(null);
+                              }
+                            }}
+                            disabled={updatingId === check.id}
+                            className="bg-card border-2 border-accent rounded-lg px-2 py-1 outline-none text-xs font-bold text-text-main text-center"
+                            defaultValue={(check as any).checkDueDate ? String((check as any).checkDueDate).split("T")[0] : ""}
                           />
                         ) : (
                           <div
@@ -716,25 +737,25 @@ export default function CheckListView() {
                             title={language === "ar" ? "انقر لتعديل التاريخ" : "Cliquer pour modifier la date"}
                           >
                             <span className="font-mono">
-                              {(check as any).checkDueDate
-                                ? new Date((check as any).checkDueDate).toLocaleDateString(language === "ar" ? "ar-MA" : "fr-FR", {
-                                    day: "2-digit",
-                                    month: "short",
-                                    year: "numeric"
-                                  })
-                                : language === "ar"
-                                  ? "أدخل التاريخ"
-                                  : "Non spécifié"}
+                              {(() => {
+                                const rawDue = (check as any).checkDueDate;
+                                if (!rawDue) return language === "ar" ? "أدخل التاريخ" : "Non spécifié";
+                                const d = new Date(rawDue);
+                                return Number.isNaN(d.getTime())
+                                  ? "—"
+                                  : d.toLocaleDateString(language === "ar" ? "ar-MA" : "fr-FR", { day: "2-digit", month: "short", year: "numeric" });
+                              })()}
                             </span>
                           </div>
                         )}
 
                         {/* Relative Due Badge */}
                         {(() => {
-                          if (!(check as any).checkDueDate || status === "CASHED" || status === "REJECTED") return null;
+                          if (!(check as any).checkDueDate || status === "CASHED" || isStatusBounced) return null;
                           const today = new Date();
                           today.setHours(0, 0, 0, 0);
                           const due = new Date((check as any).checkDueDate);
+                          if (Number.isNaN(due.getTime())) return null;
                           due.setHours(0, 0, 0, 0);
                           const diff = Math.round((due.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
 
@@ -763,7 +784,12 @@ export default function CheckListView() {
                         })()}
 
                         <div className="text-[10px] text-text-secondary font-mono mt-0.5 opacity-70">
-                          {new Date(check.date).toLocaleDateString(language === "ar" ? "ar-MA" : "fr-FR", { day: "2-digit", month: "short", year: "numeric" })}
+                          {(() => {
+                            const d = check.date ? new Date(check.date) : null;
+                            return d && !Number.isNaN(d.getTime())
+                              ? d.toLocaleDateString(language === "ar" ? "ar-MA" : "fr-FR", { day: "2-digit", month: "short", year: "numeric" })
+                              : "—";
+                          })()}
                         </div>
                       </td>
 
@@ -774,14 +800,14 @@ export default function CheckListView() {
                             "text-[10px] font-black uppercase px-2.5 py-1 rounded-xl inline-flex items-center gap-1.5 border shadow-2xs",
                             status === "CASHED"
                               ? "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:border-emerald-800"
-                              : status === "REJECTED"
+                              : isStatusBounced
                                 ? "bg-red-50 text-red-700 border-red-200 dark:bg-red-950/40 dark:border-red-800"
                                 : "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:border-amber-800"
                           )}
                         >
                           {status === "CASHED" ? (
                             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                          ) : status === "REJECTED" ? (
+                          ) : isStatusBounced ? (
                             <XCircle className="w-3.5 h-3.5 text-red-600" />
                           ) : (
                             <Clock className="w-3.5 h-3.5 text-amber-600" />

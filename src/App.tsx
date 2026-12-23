@@ -460,11 +460,21 @@ export default function App() {
                 setAuth(verifiedUser, u.token);
                 setProfileReady(true);
               }
-            } catch (verifErr) {
-              // Fail closed: require fresh verification rather than trusting unverified localStorage
-              console.warn("Session verification failed, forcing re-login:", verifErr);
-              localStorage.removeItem('pos_user');
-              authLogout();
+            } catch (verifErr: any) {
+              // Only force logout on explicit auth errors (401/403); keep session intact during transient network/5xx cold starts
+              const msg = String(verifErr?.message || '');
+              const isExplicitAuthFail = /\b(401|403|unauthorized|forbidden|expired|invalid)\b/i.test(msg);
+              if (isExplicitAuthFail) {
+                console.warn("Session rejected by server, forcing re-login:", verifErr);
+                localStorage.removeItem('pos_user');
+                authLogout();
+              } else {
+                console.warn("Transient session verification error, keeping cached session:", verifErr);
+                setUser(u);
+                setCurrentUserRole(u.role || 'staff');
+                setAuth(u, u.token);
+                setProfileReady(true);
+              }
             }
           } else {
             localStorage.removeItem('pos_user');
@@ -519,7 +529,7 @@ export default function App() {
     };
     window.addEventListener('force_logout', handleForceLogout);
     return () => window.removeEventListener('force_logout', handleForceLogout);
-  }, []);
+  }, [language]);
 
   const handleTraditionalLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -548,6 +558,8 @@ export default function App() {
         setAuth(userData, result.user.token || '');
         setProfileReady(true);
         setMessage({ text: t.loginSuccess, type: 'success' });
+      } else {
+        setMessage({ text: result?.message || t.loginFailed, type: 'error' });
       }
     } catch (err: any) {
       console.error(err);
@@ -594,23 +606,19 @@ export default function App() {
     };
   }, [user, language]);
 
-  // Auto Backup Hook (Runs locally to trigger serverless backend backups reliably)
+  // Auto Backup Hook (Admin only, runs locally to trigger fallback backend backups reliably)
   useEffect(() => {
-    if (!settings?.autoBackup || !user) return;
+    const isAdminSession = user && (isGamraSuperAdmin(user, null) || user.role === 'admin');
+    if (!settings?.autoBackup || !isAdminSession) return;
 
     const runAutoBackup = async () => {
       try {
-        // Backups are scheduled on the server (max once per day).
-        // Each device used to trigger a full database dump every 5 hours, which
-        // consumed most of the Neon monthly network quota. Now a device only
-        // triggers one if no backup happened for more than 3 days.
         const lastBackup = localStorage.getItem('last_auto_backup_timestamp');
         const now = Date.now();
-        if (!lastBackup || now - parseInt(lastBackup) > 3 * 24 * 60 * 60 * 1000) {
-          localStorage.setItem('last_auto_backup_timestamp', now.toString());
-          
+        if (!lastBackup || now - parseInt(lastBackup, 10) > 3 * 24 * 60 * 60 * 1000) {
           console.log("Triggering fallback auto-backup...");
-          await api.sendBackupEmail().catch(() => {});
+          await api.sendBackupEmail();
+          localStorage.setItem('last_auto_backup_timestamp', now.toString());
         }
       } catch (err) {
         console.error("Auto backup error:", err);
@@ -1436,7 +1444,9 @@ export default function App() {
                                 </p>
                                 <div className="mt-2.5 flex items-center justify-between gap-2">
                                   <span className="text-[9px] font-bold text-accent/80 group-hover:text-accent flex items-center gap-1 uppercase tracking-wider">
-                                    {language === 'ar' ? 'انقر لتعديل المخزون' : language === 'fr' ? 'Cliquer pour ajuster le stock' : 'Click to adjust stock'}
+                                    {note.type === 'STOCK'
+                                      ? (language === 'ar' ? 'انقر لتعديل المخزون' : language === 'fr' ? 'Cliquer pour ajuster le stock' : 'Click to adjust stock')
+                                      : (language === 'ar' ? 'انقر لعرض التفاصيل' : language === 'fr' ? 'Cliquer pour voir les détails' : 'Click to view details')}
                                   </span>
                                   {(!note.isRead || note.isRead === 0) && (
                                     <button 

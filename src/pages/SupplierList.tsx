@@ -1437,10 +1437,11 @@ export default function SupplierList({ permissions }: { permissions: any }) {
                               <button
                                 type="button"
                                 onClick={() => {
-                                  if (selectedSupplier.phone) {
-                                    navigator.clipboard.writeText(selectedSupplier.phone);
-                                    setCopiedPhone(true);
-                                    setTimeout(() => setCopiedPhone(false), 1800);
+                                  if (selectedSupplier.phone && navigator.clipboard?.writeText) {
+                                    navigator.clipboard.writeText(selectedSupplier.phone).then(() => {
+                                      setCopiedPhone(true);
+                                      setTimeout(() => setCopiedPhone(false), 1800);
+                                    }).catch(() => {});
                                   }
                                 }}
                                 className="p-1 hover:bg-card rounded-lg text-text-secondary hover:text-text-main transition-colors"

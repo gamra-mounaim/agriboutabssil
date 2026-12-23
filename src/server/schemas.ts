@@ -39,6 +39,21 @@ export const productSchema = z.object({
   isArchived: z.boolean().optional().default(false),
 });
 
+// Update schema avoids defaults that could silently overwrite omitted fields (e.g., isArchived, barcode, supplier)
+export const productUpdateSchema = z.object({
+  name: z.string().trim().min(1, "Name is required").max(200, "Name too long"),
+  price: z.preprocess((val) => parseNumber(val, NaN), z.number().finite().min(0, "Price must be non-negative")),
+  costPrice: z.preprocess((val) => (val === undefined ? undefined : parseNumber(val, NaN)), z.number().finite().min(0, "Cost price must be non-negative")).optional(),
+  qty: z.preprocess((val) => (val === undefined ? undefined : parseNumber(val, NaN)), z.number().finite().min(0, "Quantity cannot be negative")).optional(),
+  minStock: z.preprocess((val) => (val === undefined ? undefined : parseNumber(val, NaN)), z.number().finite().min(0)).optional(),
+  barcode: z.string().max(120).optional().nullable(),
+  categoryId: z.string().max(120).optional().nullable(),
+  supplier: z.string().max(200).optional().nullable(),
+  supplierId: z.string().max(120).optional().nullable(),
+  actor: z.string().max(120).optional().nullable(),
+  isArchived: z.boolean().optional(),
+});
+
 export const productAdjustSchema = z.object({
   type: z.preprocess((v) => (typeof v === 'string' ? v.trim().toLowerCase() : v), z.enum(['in', 'out'])),
   quantity: z.preprocess((val) => parseNumber(val, NaN), z.number().finite().positive("Quantity must be greater than 0")),
@@ -121,11 +136,16 @@ export const supplierUpdateSchema = z.object({
   dueDate: z.string().max(80).optional().nullable(),
 });
 
+const normalizedEntityPaymentMethod = z.preprocess(
+  (val) => (val === undefined || val === null || val === '' ? undefined : typeof val === 'string' ? val.trim().toLowerCase() : val),
+  z.enum(['cash', 'check', 'card', 'transfer', 'virement', 'bank']).optional()
+);
+
 export const paymentSchema = z.object({
   amount: z.preprocess((val) => parseNumber(val, NaN), z.number().finite().min(0.01, "Amount must be greater than 0")),
   description: z.string().max(500).optional().nullable(),
-  payment_method: z.string().max(40).optional().nullable(),
-  paymentMethod: z.string().max(40).optional().nullable(),
+  payment_method: normalizedEntityPaymentMethod,
+  paymentMethod: normalizedEntityPaymentMethod,
   check_number: z.string().max(120).optional().nullable(),
   checkNumber: z.string().max(120).optional().nullable(),
   check_due_date: z.string().max(80).optional().nullable(),
@@ -157,6 +177,23 @@ export const checkStatusSchema = z.object({
 
 export const checkAmountSchema = z.object({
   amount: z.preprocess((val) => parseNumber(val, NaN), z.number().finite().min(0, "Check amount cannot be negative")),
+});
+
+export const checkDateSchema = z.object({
+  date: z.union([z.string().max(80), z.null()]).optional().refine((val) => {
+    if (val === undefined || val === null || val === '') return true;
+    const d = new Date(val);
+    return !Number.isNaN(d.getTime());
+  }, "Invalid check due date"),
+});
+
+export const draftSaleSchema = z.object({
+  id: z.string().max(120).optional(),
+  customerId: z.string().max(120).optional().nullable(),
+  customerName: z.string().max(200).optional().nullable(),
+  cartData: z.union([z.string().max(200000), z.array(z.any()).max(500)]),
+  discount: z.preprocess((val) => parseNumber(val, 0), z.number().finite().min(0)).optional().default(0),
+  total: z.preprocess((val) => parseNumber(val, 0), z.number().finite().min(0)).optional().default(0),
 });
 
 export const settingsSchema = z.object({

@@ -43,6 +43,8 @@ export default function FinancialDashboardView({ permissions, currency, onNaviga
   const [damagesData, setDamagesData] = useState<{ totalLoss: number, count: number, totalQty: number } | null>(null);
 
   useEffect(() => {
+    const canViewDamages = Boolean(permissions?.stock || permissions?.editStock || permissions?.financials);
+    if (!canViewDamages) return;
     let isMounted = true;
     api.getDamagesReport().then((data: any) => {
       if (!isMounted) return;
@@ -59,7 +61,7 @@ export default function FinancialDashboardView({ permissions, currency, onNaviga
       setDamagesData({ totalLoss, count, totalQty });
     }).catch(console.error);
     return () => { isMounted = false; };
-  }, []);
+  }, [permissions?.stock, permissions?.editStock, permissions?.financials]);
 
   const totalDamagesLoss = damagesData !== null
     ? damagesData.totalLoss 
@@ -143,8 +145,8 @@ export default function FinancialDashboardView({ permissions, currency, onNaviga
 
   const lowStock = products.filter(p => !p.isArchived && p.qty <= (p.minStock ?? settings?.lowStockThreshold ?? 5));
   const topProductsList = useMemo(() => {
-    if (trendPeriod === '7d' && stats?.topProducts7Days?.length) return stats.topProducts7Days;
-    if (trendPeriod === '30d' && stats?.topProducts30Days?.length) return stats.topProducts30Days;
+    if (trendPeriod === '7d') return stats?.topProducts7Days || [];
+    if (trendPeriod === '30d') return stats?.topProducts30Days || [];
     return stats?.topProductsList || [];
   }, [trendPeriod, stats]);
   const dormantStockList = stats?.dormantStockList || [];
@@ -911,7 +913,7 @@ export default function FinancialDashboardView({ permissions, currency, onNaviga
 
               <div className="flex items-center justify-between gap-2 mt-3 pt-2.5 border-t border-white/10 text-[11px] relative z-10">
                 <span className="text-white/60 font-medium">
-                  {settings?.shop_name || 'AGRI BOUTABSSIL'}
+                  {settings?.shopName || settings?.shop_name || 'AGRI BOUTABSSIL'}
                 </span>
                 <span className="text-[9px] font-black uppercase px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-mono">
                   {stats?.transactions ?? sales.length} {language === 'ar' ? 'فاتورة' : 'ventes'}
@@ -1192,7 +1194,7 @@ export default function FinancialDashboardView({ permissions, currency, onNaviga
                     <div className="flex items-center justify-between mb-6">
                        <h3 className="text-xs font-black uppercase tracking-widest text-text-main flex items-center gap-2">
                          <TrendingUp className="w-5 h-5 text-accent" />
-                         {trendPeriod === '30d'
+                         {trendPeriod === '30d' || trendPeriod === 'all'
                            ? (language === 'ar' ? 'تطور المبيعات والأرباح (آخر 30 يوم)' : 'Évolution Ventes & Bénéfices (30 Jours)')
                            : t.salesTrend7Days}
                        </h3>
@@ -1207,7 +1209,7 @@ export default function FinancialDashboardView({ permissions, currency, onNaviga
                                : <ArrowDownRight className="w-3.5 h-3.5" />}
                              {Math.abs(pctChange).toFixed(1)}%
                              <span className="opacity-60 font-medium">
-                               {trendPeriod === '30d'
+                               {trendPeriod === '30d' || trendPeriod === 'all'
                                  ? (language === 'ar' ? 'vs شهر' : 'vs 30j préc.')
                                  : (language === 'ar' ? 'vs أسبوع' : language === 'fr' ? 'vs sem. préc.' : 'vs last wk')}
                              </span>

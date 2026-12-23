@@ -59,9 +59,10 @@ interface DamageRecord {
 }
 
 export default function DamagesView() {
-  const { language } = useAuthStore();
+  const { language, user } = useAuthStore();
   const t = translations[language] as any;
   const isRtl = language === 'ar';
+  const canEditStock = user?.role === 'admin' || user?.id === 'admin' || user?.username?.toLowerCase() === 'gamra' || Boolean(user?.permissions?.editStock);
 
   const [records, setRecords] = useState<DamageRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -356,7 +357,7 @@ export default function DamagesView() {
                     { key: 'loss',  label: t.damagesLoss      },
                     { key: 'rsn',   label: t.damagesReason    },
                     { key: 'actor', label: t.damagesActor     },
-                    { key: 'actions', label: '' },
+                    ...(canEditStock ? [{ key: 'actions', label: '' }] : []),
                   ].map(col => (
                     <th
                       key={col.key}
@@ -376,8 +377,10 @@ export default function DamagesView() {
                     const qty      = r.quantity ?? r.qty ?? 0;
                     const cost     = r.costPrice ?? r.cost_price ?? 0;
                     const loss     = qty * cost;
-                    const dateStr  = r.timestamp || r.date
-                      ? new Date(r.timestamp || r.date || '').toLocaleDateString(
+                    const rawDate  = r.timestamp || r.date;
+                    const parsedD  = rawDate ? new Date(rawDate) : null;
+                    const dateStr  = parsedD && !Number.isNaN(parsedD.getTime())
+                      ? parsedD.toLocaleDateString(
                           language === 'ar' ? 'ar-MA' : language === 'fr' ? 'fr-FR' : 'en-GB'
                         )
                       : '—';
@@ -425,16 +428,18 @@ export default function DamagesView() {
                             {actor}
                           </div>
                         </td>
-                        <td className="px-5 py-3.5 text-right">
-                          <button
-                            onClick={() => handleDelete(r.id)}
-                            disabled={isDeleting === r.id}
-                            title={isRtl ? 'استرجاع للمخزون' : 'Remettre en stock'}
-                            className="p-2 text-text-secondary hover:text-emerald-600 hover:bg-emerald-50 rounded-xl transition-all disabled:opacity-50"
-                          >
-                            <Undo className={cn("w-4 h-4", isDeleting === r.id && "animate-spin")} />
-                          </button>
-                        </td>
+                        {canEditStock && (
+                          <td className={cn("px-5 py-3.5", isRtl ? "text-left" : "text-right")}>
+                            <button
+                              onClick={() => handleDelete(r.id)}
+                              disabled={isDeleting === r.id}
+                              title={isRtl ? 'استرجاع للمخزون' : 'Remettre en stock'}
+                              className="p-2 text-text-secondary hover:text-emerald-600 hover:bg-emerald-50 rounded-xl transition-all disabled:opacity-50"
+                            >
+                              <Undo className={cn("w-4 h-4", isDeleting === r.id && "animate-spin")} />
+                            </button>
+                          </td>
+                        )}
                       </motion.tr>
                     );
                   })}

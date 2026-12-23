@@ -267,7 +267,8 @@ export default function HistoryView({
     fetchSalesPage,
     activitiesTotal,
     activitiesPage,
-    fetchActivitiesPage
+    fetchActivitiesPage,
+    setMessage
   } = useStore();
 
   const { language, user: currentUser } = useAuthStore();
@@ -368,7 +369,7 @@ export default function HistoryView({
       if (targetSale) {
         printInvoice(targetSale);
       } else {
-        alert(language === 'ar' ? `لم يتم العثور على الفاتورة رقم ${numStr}` : `Facture N° ${numStr} introuvable.`);
+        setMessage({ text: language === 'ar' ? `لم يتم العثور على الفاتورة رقم ${numStr}` : `Facture N° ${numStr} introuvable.`, type: 'error' });
       }
     } catch (e) {
       console.error("Error fetching invoice", e);
@@ -1806,9 +1807,11 @@ export default function HistoryView({
               <div className="p-4 border-t border-border-subtle bg-slate-50/50 dark:bg-slate-900/40 flex items-center justify-between gap-3">
                 <button
                   onClick={() => {
-                    navigator.clipboard.writeText(`[${selectedActivity.type}] ${selectedActivity.details} (${getActorDisplayName(selectedActivity)} - ${selectedActivity.timestamp})`);
-                    setIsCopied(true);
-                    setTimeout(() => setIsCopied(false), 2000);
+                    if (!navigator.clipboard?.writeText) return;
+                    navigator.clipboard.writeText(`[${selectedActivity.type}] ${selectedActivity.details} (${getActorDisplayName(selectedActivity)} - ${selectedActivity.timestamp})`).then(() => {
+                      setIsCopied(true);
+                      setTimeout(() => setIsCopied(false), 2000);
+                    }).catch(() => {});
                   }}
                   className="px-4 py-2.5 rounded-xl border border-border-subtle text-xs font-bold text-text-secondary hover:text-text-main bg-white dark:bg-slate-800 transition-all flex items-center gap-1.5 active:scale-95 shadow-xs"
                 >

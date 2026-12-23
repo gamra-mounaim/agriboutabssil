@@ -22,6 +22,7 @@ const { Search, Archive, Flame, ArrowUpDown, ArrowRightLeft, Hash, User, Calenda
 export default function POS() {
   const { products, categories, customers, settings, draftSales, fetchData: onRefresh, setMessage } = useStore();
   const { language, user } = useAuthStore();
+  const canViewCostPrice = user?.role === 'admin' || user?.id === 'admin' || user?.username?.toLowerCase() === 'gamra' || Boolean(user?.permissions?.viewCostPrice);
 
   const t = translations[language];
   const [cart, setCart] = useState<SaleItem[]>([]);
@@ -143,22 +144,23 @@ export default function POS() {
   }, [search, products]);
 
   const addToCart = (p: Product) => {
-    const existing = cart.find(item => item.productId === p.id);
-    if (existing) {
-      if (existing.qty + 1 > p.qty) {
-        setMessage({ text: language === 'ar' ? "الكمية المطلوبة تتجاوز المخزون" : "Requested quantity exceeds stock", type: 'error' });
-        return;
+    setCart(prevCart => {
+      const existing = prevCart.find(item => item.productId === p.id);
+      if (existing) {
+        if (existing.qty + 1 > p.qty) {
+          setMessage({ text: language === 'ar' ? "الكمية المطلوبة تتجاوز المخزون" : "Requested quantity exceeds stock", type: 'error' });
+          return prevCart;
+        }
+        return prevCart.map(item => item.productId === p.id ? { ...item, qty: item.qty + 1 } : item);
       }
-      setCart(cart.map(item => item.productId === p.id ? { ...item, qty: item.qty + 1 } : item));
-    } else {
       if (p.qty <= 0) {
         setMessage({ text: language === 'ar' ? "المنتج غير متوفر" : "Product out of stock", type: 'error' });
-        return;
+        return prevCart;
       }
       const priceToUse = isFlahActive ? Math.round(p.price * 1.1 * 100) / 100 : p.price;
-      setCart([...cart, { productId: p.id, name: p.name, price: priceToUse, qty: 1 }]);
       setOriginalPrices(prev => ({ ...prev, [p.id]: p.price }));
-    }
+      return [...prevCart, { productId: p.id, name: p.name, price: priceToUse, qty: 1 }];
+    });
   };
 
   const updateCartQty = (productId: string, newQty: number) => {
@@ -338,6 +340,7 @@ export default function POS() {
         setCheckNumber('');
         setCheckOwner('');
         setCheckBank('');
+        setCheckDueDate('');
         setCheckAmount('');
         setMixteCash('');
         setMixteCheck('');
@@ -387,7 +390,10 @@ export default function POS() {
   const handleResumeDraft = async (draft: any) => {
     try {
       const cartData = typeof draft.cartData === 'string' ? JSON.parse(draft.cartData) : draft.cartData;
-      const safeCart = Array.isArray(cartData) ? cartData : [];
+      if (!Array.isArray(cartData)) {
+        throw new Error('Corrupt draft cart data');
+      }
+      const safeCart = cartData;
       // Populate originalPrices from live product catalog so toggling FLAH never compounds prices
       const restoredOriginals: Record<string, number> = {};
       safeCart.forEach((item: any) => {
@@ -919,9 +925,17 @@ export default function POS() {
                     value={item.qty}
                     onFocus={e => e.target.select()}
                     onChange={e => {
-                      const val = parseFloat(e.target.value);
+                      const raw = e.target.value;
+                      if (raw === '') return;
+                      const val = parseFloat(raw);
                       if (!isNaN(val) && val > 0) {
                         updateCartQty(item.productId, val);
+                      }
+                    }}
+                    onBlur={e => {
+                      const val = parseFloat(e.target.value);
+                      if (isNaN(val) || val <= 0) {
+                        updateCartQty(item.productId, 1);
                       }
                     }}
                     className="w-10 text-center text-xs font-black text-text-main bg-transparent outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
@@ -1054,10 +1068,6 @@ export default function POS() {
                            }}
                            onFocus={() => {
                              setShowCustomerDropdown(true);
-                             if (selectedCustomerId) {
-                               setCustomerSearchQuery('');
-                               setSelectedCustomerId('');
-                             }
                            }}
                         />
                       </div>
@@ -1312,9 +1322,11 @@ export default function POS() {
                   <AlertTriangle className="w-3.5 h-3.5" />
                   {language === 'ar' ? 'تنبيه : بيع بالخسارة' : 'Alerte : Vente à perte'}
                 </span>
-                <span className="text-xs font-black">
-                  -{formatNumber(estimatedLoss)} {t.currency}
-                </span>
+                {canViewCostPrice && (
+                  <span className="text-xs font-black">
+                    -{formatNumber(estimatedLoss)} {t.currency}
+                  </span>
+                )}
               </div>
             )}
 
@@ -1357,6 +1369,7 @@ export default function POS() {
                     setCheckNumber('');
                     setCheckOwner('');
                     setCheckBank('');
+                    setCheckDueDate('');
                     setIsFlahActive(false);
                     setOriginalPrices({});
                   }}
@@ -1365,7 +1378,7 @@ export default function POS() {
                   {t.clear || 'Clear'}
                 </button>
                 <button 
-                  disabled={cart.length === 0 || ((paymentMethod === 'debt' || paymentMethod === 'mixte') && !selectedCustomerId) || isCheckingOut}
+                  disabled={cart.length === 0 || ((paymentMethod === 'debt' || (paymentMethod === 'mixte' && mixteDebtVal > 0.005)) && !selectedCustomerId) || isCheckingOut}
                   onClick={handleCheckoutInitiate}
                   className="flex-1 bg-accent text-white font-black text-xs uppercase tracking-wider py-2.5 rounded-lg shadow-md shadow-accent/20 hover:shadow-accent/40 hover:-translate-y-0.5 active:translate-y-0 active:shadow-none transition-all disabled:opacity-30 disabled:grayscale disabled:translate-y-0 disabled:shadow-none"
                 >
@@ -1431,8 +1444,14 @@ export default function POS() {
                           <div key={it.productId} className="flex items-center justify-between p-2 rounded-xl bg-danger/5 border border-danger/20 text-xs">
                             <span className="font-bold text-text-main truncate max-w-[180px]">{it.name} (x{it.qty})</span>
                             <div className="flex items-center gap-3">
-                              <span className="text-[10px] text-text-secondary">Achat: {formatNumber(cost)} | Vente: {formatNumber(it.price)}</span>
-                              <span className="font-black text-danger">{formatNumber(diff)} {t.currency}</span>
+                              {canViewCostPrice ? (
+                                <>
+                                  <span className="text-[10px] text-text-secondary">Achat: {formatNumber(cost)} | Vente: {formatNumber(it.price)}</span>
+                                  <span className="font-black text-danger">{formatNumber(diff)} {t.currency}</span>
+                                </>
+                              ) : (
+                                <span className="text-[10px] text-text-secondary">Vente: {formatNumber(it.price)} {t.currency}</span>
+                              )}
                             </div>
                           </div>
                         );
